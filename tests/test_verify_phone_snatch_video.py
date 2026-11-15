@@ -16,7 +16,7 @@ from modules.m4_rule_fusion import RuleBasedFusionEngine
 from modules.m5_llm_dispatcher import LLMCognitiveDispatcher
 
 def test_uploaded_video():
-    vpath = list((BASE_DIR / "samples").glob("*Ghar*phone*chori*.mp4"))[0]
+    vpath = list(Path("samples").glob("*Ghar*phone*chori*.mp4"))[0]
     print(f"Testing on video: {vpath.name}")
     cap = cv2.VideoCapture(str(vpath))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0

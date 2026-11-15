@@ -1,14 +1,5 @@
-"""
-Supervised ConvLSTM behaviour classifier (EXPERIMENTAL / advisory).
-
-Known limitation: the shipped checkpoint was trained mostly on synthetic blobs plus a few clips labelled by
-file name, so it recognises scene appearance (brightness, which video) rather than behaviour.
-Module 2 therefore keeps it OFF by default (enable with env M2_ENABLE_SUPERVISED_NET=1) and never lets it
-drive alerts. The decision path is: kinematic rules on tracked objects + the trained anomaly ConvLSTM
-(modules/convlstm_anomaly.py).
-"""
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
@@ -156,6 +147,7 @@ class ConvLSTMBehaviorClassifier(nn.Module):
         final_pooled = pooled_seq[:, -1]  # (B, hidden)
         rep = torch.cat([final_pooled, temporal_mean], dim=1)  # (B, 2 * hidden)
         logits = self.classifier(rep)
+        return logits, final_h
         return logits, final_h
 
     @torch.no_grad()
