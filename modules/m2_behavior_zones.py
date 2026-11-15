@@ -7,8 +7,9 @@ Architecture:
        - Channel 0: Spatial Gaussian Presence & Posture Aspect Ratio (h/w)
        - Channel 1: Spatial Motion Displacement & Velocity Flow
        - Channel 2: Spatiotemporal Dynamic Delta & Kinetic Acceleration
-  3. 2D ConvLSTM Recurrent Engine:
-       - Computes 2D spatiotemporal convolutions over sliding temporal sequences (T=16)
+  3. TRAINED 2D ConvLSTM next-frame predictor (modules/convlstm_anomaly.py):
+       - Learns normal motion from normal footage; prediction error = anomaly score
+       - Fed by YOLO tensors or directly by the camera frame; stepped at a fixed 10 Hz (checkpoint: models/convlstm_ae.pt)
        - Captures directional motion vectors, posture transitions (falls), localized dwell (loitering),
          and chaotic kinetic perturbations (erratic pacing / fighting).
   4. Multi-Class Behavior Classifier:
@@ -20,7 +21,7 @@ Architecture:
        - NORMAL_WALKING: Upright posture, steady speed (20-130 px/s), smooth trajectory
        - STATIONARY_IDLE: Upright posture, minimal displacement, non-restricted sector
   5. Ray-Casting Geofence Engine: Checks intrusions & dwell times in restricted polygons.
-  6. Edge-Optimized: Entire ConvLSTM + Behavior Analysis executes in < 2ms.
+  6. ANOMALOUS_MOTION: learned (not rule-based) class raised when the ConvLSTM score is high.
 
 Web Console: http://127.0.0.1:8000
 """
@@ -38,108 +39,13 @@ import numpy as np
 import uvicorn
 from fastapi import FastAPI, Query, UploadFile, File
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
-import torch
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from modules.m1_yolo_tracker import ZeroLagVideoStream, YOLOTrackerEngine, SURVEILLANCE_CLASSES, CLASS_COLORS
-from modules.convlstm_net import (
-    BEHAVIOR_CLASSES,
-    CLASS_TO_IDX,
-    IDX_TO_CLASS,
-    ConvLSTMBehaviorClassifier,
-)
-
-
-# ---------------------------------------------------------------------------
-# 1. 2D ConvLSTM Cell (Spatiotemporal Recurrent Unit)
-# ---------------------------------------------------------------------------
-class ConvLSTMCell:
-    """
-    2D Convolutional LSTM cell operating on multi-channel spatial feature grids.
-    Replaces matrix multiplication with 2D spatial convolutions to maintain
-    spatial coordinate topology across consecutive temporal frames.
-    """
-
-    def __init__(
-        self,
-        in_channels: int = 3,
-        hidden_channels: int = 4,
-        kernel_size: int = 3,
-        grid_size: Tuple[int, int] = (64, 64),
-    ):
-        self.in_channels = in_channels
-        self.hidden_channels = hidden_channels
-        self.kernel_size = kernel_size
-        self.H, self.W = grid_size
-        self.pad = kernel_size // 2
-
-        # Try to use PyTorch if available for ultra-fast C++ SIMD convolutions
-        self.use_torch = False
-        try:
-            import torch
-            import torch.nn as nn
-            self.torch = torch
-            self.torch_conv = nn.Conv2d(
-                in_channels=in_channels + hidden_channels,
-                out_channels=4 * hidden_channels,
-                kernel_size=kernel_size,
-                padding=self.pad,
-                bias=True,
-            )
-            # Initialize with small variance to prevent gate saturation
-            nn.init.orthogonal_(self.torch_conv.weight, gain=0.6)
-            nn.init.zeros_(self.torch_conv.bias)
-            self.torch_conv.eval()
-            self.use_torch = True
-        except Exception:
-            self.use_torch = False
-
-        # Fallback NumPy weights
-        total_in = in_channels + hidden_channels
-        np.random.seed(42)
-        self.W_gates = np.random.randn(4 * hidden_channels, total_in, kernel_size, kernel_size).astype(np.float32) * 0.08
-        self.b_gates = np.zeros((4 * hidden_channels, 1, 1), dtype=np.float32)
-
-    def _conv2d_fast(self, x: np.ndarray) -> np.ndarray:
-        """Runs fast 2D spatial convolution across gates."""
-        if self.use_torch:
-            with self.torch.inference_mode():
-                tx = self.torch.from_numpy(x).unsqueeze(0)  # Shape: (1, C_in, H, W)
-                out = self.torch_conv(tx).squeeze(0).numpy()
-                return out
-
-        # Optimized OpenCV 2D filter fallback (0.1ms per channel)
-        C_out, C_in, kH, kW = self.W_gates.shape
-        out = np.zeros((C_out, self.H, self.W), dtype=np.float32)
-        for co in range(C_out):
-            acc = np.full((self.H, self.W), float(self.b_gates[co, 0, 0]), dtype=np.float32)
-            for ci in range(C_in):
-                kernel = self.W_gates[co, ci]
-                acc += cv2.filter2D(x[ci], -1, kernel, borderType=cv2.BORDER_CONSTANT)
-            out[co] = acc
-        return out
-
-    def forward(self, x: np.ndarray, h: np.ndarray, c: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        x: (in_channels, H, W) current spatiotemporal input tensor
-        h: (hidden_channels, H, W) previous hidden state
-        c: (hidden_channels, H, W) previous cell state
-        """
-        combined = np.concatenate([x, h], axis=0)  # (in_channels + hidden, H, W)
-        gates = self._conv2d_fast(combined)
-
-        hc = self.hidden_channels
-        i_gate = 1.0 / (1.0 + np.exp(-np.clip(gates[0:hc], -8.0, 8.0)))
-        f_gate = 1.0 / (1.0 + np.exp(-np.clip(gates[hc:2 * hc], -8.0, 8.0)))
-        c_cand = np.tanh(gates[2 * hc:3 * hc])
-        o_gate = 1.0 / (1.0 + np.exp(-np.clip(gates[3 * hc:4 * hc], -8.0, 8.0)))
-
-        c_next = f_gate * c + i_gate * c_cand
-        h_next = o_gate * np.tanh(c_next)
-        return h_next, c_next
+from modules.convlstm_anomaly import ConvLSTMAnomalyDetector
 
 
 # ---------------------------------------------------------------------------
@@ -181,6 +87,7 @@ class YOLOConvLSTMBehaviorAnalyzer:
         "LOITERING_LINGERING",
         "RESTRICTED_INTRUSION",
         "ERRATIC_PACING",
+        "ANOMALOUS_MOTION",
         "NORMAL_WALKING",
         "STATIONARY_IDLE",
         "SCENE_EMPTY_SECURE",
@@ -192,47 +99,44 @@ class YOLOConvLSTMBehaviorAnalyzer:
         seq_len: int = 16,
         loiter_limit_sec: float = 6.0,
         run_speed_thresh_px_s: float = 150.0,
+        anomaly_alert_thresh: float = 0.80,
+        convlstm_checkpoint=None,
     ):
         self.grid_H, self.grid_W = grid_size
         self.seq_len = seq_len
         self.loiter_limit = loiter_limit_sec
         self.run_speed_thresh = run_speed_thresh_px_s
 
-        # Deep PyTorch ConvLSTM Neural Network Model
-        self.net = ConvLSTMBehaviorClassifier(
-            in_channels=3,
-            num_classes=len(BEHAVIOR_CLASSES),
-            cnn_channels=24,
-            lstm_hidden=32,
-        )
-        self.model_path = BASE_DIR / "models" / "convlstm_behavior_net.pt"
-        if self.model_path.exists():
-            ckpt = torch.load(str(self.model_path), map_location="cpu")
-            self.net.load_state_dict(ckpt["model_state_dict"])
-            val_acc = ckpt.get("val_acc", 0.95)
-            print(f"[Module 2] Loaded Deep ConvLSTM Neural Network ({self.model_path.name}) - Validation Acc: {val_acc*100:.1f}%", flush=True)
-        else:
-            print("[Module 2] WARNING: convlstm_behavior_net.pt not found, initializing fresh weights.", flush=True)
-        self.net.eval()
+        # Trained ConvLSTM next-frame predictor (score 0..1; 0.5 == 99th pct of NORMAL footage)
+        self.anomaly_alert_thresh = anomaly_alert_thresh
+        self.anomaly = ConvLSTMAnomalyDetector(checkpoint=convlstm_checkpoint)
 
-        # Sliding spatiotemporal sequence buffer of T=16 frames: shape (16, 3, 64, 64)
-        self.sequence_buffer: deque = deque(maxlen=self.seq_len)
+        # Optional supervised classifier (experimental, advisory only - see modules/convlstm_net.py)
+        self.net = None
+        self.seq_buffer_len = seq_len
+        self.sequence_buffer: deque = deque(maxlen=seq_len)
+        self.prev_camera_frame: Optional[np.ndarray] = None
+        self.camera_frame_lag_buffer: deque = deque(maxlen=4)
+        if os.environ.get("M2_ENABLE_SUPERVISED_NET", "0") == "1":
+            try:
+                import torch
+                from modules.convlstm_net import ConvLSTMBehaviorClassifier
+                net = ConvLSTMBehaviorClassifier()
+                ck_path = BASE_DIR / "models" / "convlstm_behavior_net.pt"
+                net.load_state_dict(torch.load(str(ck_path), map_location="cpu", weights_only=True)["model_state_dict"])
+                self.net = net.eval()
+                print("[Module 2] Supervised ConvLSTM classifier enabled (advisory only).", flush=True)
+            except Exception as exc:
+                print(f"[Module 2] Supervised classifier unavailable: {exc}", flush=True)
 
-        # 3-channel ConvLSTM (Presence, Velocity Flow, Temporal Delta)
-        self.convlstm = ConvLSTMCell(in_channels=3, hidden_channels=4, kernel_size=3, grid_size=grid_size)
-        self.h_state = np.zeros((4, self.grid_H, self.grid_W), dtype=np.float32)
-        self.c_state = np.zeros((4, self.grid_H, self.grid_W), dtype=np.float32)
-
-        # Sliding buffer of previous presence channel for delta computation
-        self.prev_presence_map = np.zeros((self.grid_H, self.grid_W), dtype=np.float32)
+        # De-duplication of stateful updates (several consumers read the same detections)
+        self._last_det_version = None
+        self._last_result = None
+        self._last_result_wall = 0.0
 
         # Per-track trajectory & kinematic memory: tid -> deque of (t, cx, cy, w, h, ar, speed)
         self.trajectories: Dict[int, deque] = {}
         self.zone_entry_times: Dict[Tuple[int, str], float] = {}
-
-        # Direct camera frame memory for ConvLSTM
-        self.prev_camera_frame: Optional[np.ndarray] = None
-        self.camera_frame_lag_buffer: deque = deque(maxlen=4)
 
         # Fall event latch to preserve alert state over consecutive frames
         self.fall_latches: Dict[int, float] = {}
@@ -266,117 +170,17 @@ class YOLOConvLSTMBehaviorAnalyzer:
             },
         }
 
-    def extract_direct_camera_tensor(self, camera_frame: Optional[np.ndarray]) -> np.ndarray:
-        """
-        Constructs a 3-channel (3 x 64 x 64) spatiotemporal input tensor directly
-        from the raw camera video frame, completely independent of YOLO detections.
-        
-          - Channel 0: Normalized Grayscale Scene Structure (visual presence & geometry)
-          - Channel 1: Instantaneous Pixel Velocity Difference |I_t - I_{t-1}|
-          - Channel 2: Dynamic Multi-Step Temporal Persistence Flow |I_t - I_{t-3}|
-        """
-        if camera_frame is None:
-            return np.zeros((3, self.grid_H, self.grid_W), dtype=np.float32)
-
-        # Convert to single-channel luminance / grayscale
-        if len(camera_frame.shape) == 3 and camera_frame.shape[2] == 3:
-            gray = cv2.cvtColor(camera_frame, cv2.COLOR_BGR2GRAY)
-        elif len(camera_frame.shape) == 3 and camera_frame.shape[2] == 1:
-            gray = camera_frame[:, :, 0]
-        else:
-            gray = camera_frame
-
-        # Resize directly to 64x64 spatiotemporal grid
+    def extract_direct_camera_tensor(self, camera_frame: np.ndarray) -> np.ndarray:
+        """3 x 64 x 64 tensor from the raw camera frame (gray, |I_t-I_t-1|, |I_t-I_t-3|) for the optional supervised net."""
+        gray = cv2.cvtColor(camera_frame, cv2.COLOR_BGR2GRAY) if camera_frame.ndim == 3 else camera_frame
         g64 = cv2.resize(gray, (self.grid_W, self.grid_H), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-
         if self.prev_camera_frame is None:
             self.prev_camera_frame = g64.copy()
-
-        # Channel 1: Instantaneous pixel motion delta
-        ch1_diff = np.abs(g64 - self.prev_camera_frame)
+        d1 = np.abs(g64 - self.prev_camera_frame)
         self.prev_camera_frame = g64.copy()
-
-        # Channel 2: Multi-step dynamic motion persistence
-        if len(self.camera_frame_lag_buffer) == 0:
-            ch2_lag = ch1_diff.copy()
-        else:
-            ch2_lag = np.abs(g64 - self.camera_frame_lag_buffer[0])
+        d2 = np.abs(g64 - self.camera_frame_lag_buffer[0]) if len(self.camera_frame_lag_buffer) else d1.copy()
         self.camera_frame_lag_buffer.append(g64.copy())
-
-        tensor = np.stack([g64, ch1_diff, ch2_lag], axis=0)  # (3, 64, 64)
-        return tensor
-
-    def generate_spatiotemporal_tensor(
-        self,
-        detections: List[Dict[str, Any]],
-        frame_w: int = 640,
-        frame_h: int = 480,
-    ) -> np.ndarray:
-        """
-        Constructs a 3-channel (3 x 64 x 64) spatiotemporal input tensor:
-          - Channel 0: Spatial Gaussian presence + Posture Aspect Ratio
-          - Channel 1: Motion displacement magnitude & velocity flow
-          - Channel 2: Temporal delta & kinetic impulse
-        """
-        scale_x = self.grid_W / float(frame_w)
-        scale_y = self.grid_H / float(frame_h)
-
-        ch0_presence = np.zeros((self.grid_H, self.grid_W), dtype=np.float32)
-        ch1_velocity = np.zeros((self.grid_H, self.grid_W), dtype=np.float32)
-
-        for det in detections:
-            x1, y1, x2, y2 = det["bbox"]
-            conf = det["confidence"]
-            cls_name = det["class_name"]
-            tid = det["track_id"]
-
-            bw = max(1, x2 - x1)
-            bh = max(1, y2 - y1)
-            ar = bh / float(bw)  # Aspect ratio (height / width)
-
-            # Map to 64x64 grid
-            gx1 = max(0, min(self.grid_W - 1, int(x1 * scale_x)))
-            gy1 = max(0, min(self.grid_H - 1, int(y1 * scale_y)))
-            gx2 = max(0, min(self.grid_W - 1, int(x2 * scale_x)))
-            gy2 = max(0, min(self.grid_H - 1, int(y2 * scale_y)))
-
-            cx = int((gx1 + gx2) / 2)
-            cy = int((gy1 + gy2) / 2)
-            rad_x = max(1, int((gx2 - gx1) / 2))
-            rad_y = max(1, int((gy2 - gy1) / 2))
-
-            # Channel 0: Gaussian presence ellipse
-            # Normal standing: vertical ellipse; Fallen: horizontal ellipse
-            intensity = float(conf)
-            cv2.ellipse(
-                ch0_presence,
-                (cx, cy),
-                (rad_x, rad_y),
-                0,
-                0,
-                360,
-                color=intensity,
-                thickness=-1,
-            )
-
-            # Channel 1: Velocity flow
-            speed = 0.0
-            if tid in self.trajectories and len(self.trajectories[tid]) >= 2:
-                recent_hist = self.trajectories[tid]
-                t_prev, px, py, _, _, _, _ = recent_hist[-2]
-                t_cur, nx, ny, _, _, _, _ = recent_hist[-1]
-                dt = max(0.01, t_cur - t_prev)
-                speed = math.hypot(nx - px, ny - py) / dt
-
-            norm_speed = min(1.0, speed / 250.0)
-            cv2.circle(ch1_velocity, (cx, cy), radius=max(2, rad_x), color=float(norm_speed), thickness=-1)
-
-        # Channel 2: Temporal delta across frames (kinetic movement impulse)
-        ch2_delta = np.abs(ch0_presence - self.prev_presence_map)
-        self.prev_presence_map = ch0_presence.copy()
-
-        tensor = np.stack([ch0_presence, ch1_velocity, ch2_delta], axis=0)  # (3, 64, 64)
-        return tensor
+        return np.stack([g64, d1, d2], axis=0)
 
     def evaluate_entity_behavior(
         self,
@@ -445,10 +249,6 @@ class YOLOConvLSTMBehaviorAnalyzer:
         # -------------------------------------------------------------
         # B. Posture Dynamics & Sudden Fall / Collapse
         # -------------------------------------------------------------
-        # A fall is characterized by:
-        # 1. Recent vertical downward centroid drop (vy > 65 px/s downward)
-        # 2. Aspect ratio inversion: flips from vertical (AR > 1.3) to horizontal (AR < 1.0)
-        # 3. Followed by low horizontal velocity (motionless on floor)
         is_fall = False
         if cls_name == "Person" and len(hist) >= 6:
             recent_ars = [pt[5] for pt in list(hist)[-12:]]
@@ -472,7 +272,6 @@ class YOLOConvLSTMBehaviorAnalyzer:
         # -------------------------------------------------------------
         # C. Spatial Dispersion vs Loitering
         # -------------------------------------------------------------
-        # Loitering: Entity spends >= loiter_limit seconds with confined net displacement
         is_loitering = False
         total_dwell_sec = 0.0
         if len(hist) >= 10:
@@ -482,7 +281,6 @@ class YOLOConvLSTMBehaviorAnalyzer:
             if (total_dwell_sec >= self.loiter_limit) and (net_disp < 85.0):
                 is_loitering = True
 
-        # Also check zone dwell limits
         zone_loiter = any(dwell >= self.loiter_limit for dwell in dwell_times.values())
         if zone_loiter:
             is_loitering = True
@@ -541,21 +339,14 @@ class YOLOConvLSTMBehaviorAnalyzer:
         frame_w: int,
         frame_h: int,
     ) -> Tuple[bool, str, bool, str, List[Dict[str, Any]]]:
-        """
-        Evaluates multi-agent spatiotemporal interactions to detect:
-          1. Theft / Phone / Bag Snatching (Approach -> Contact Scuffle -> Escape Sprint)
-          2. Physical Altercation / Brawl / Fight (Sustained close contact with violent agitation)
-        """
         is_theft = False
         theft_details = ""
         is_fight = False
         fight_details = ""
         interaction_links = []
 
-        # Adaptive contact threshold based on resolution
         contact_dist_thresh = max(120.0, min(frame_w, frame_h) * 0.35)
 
-        # Check all pairs of tracked persons
         for i in range(len(persons)):
             for j in range(i + 1, len(persons)):
                 p1 = persons[i]
@@ -573,7 +364,6 @@ class YOLOConvLSTMBehaviorAnalyzer:
                 y_overlap = max(0, min(b1[3], b2[3]) - max(b1[1], b2[1]))
                 has_bbox_overlap = (x_overlap > 0) and (y_overlap > 0)
                 
-                # Check proximity gap
                 x_gap = max(0, max(b1[0], b2[0]) - min(b1[2], b2[2]))
                 y_gap = max(0, max(b1[1], b2[1]) - min(b1[3], b2[3]))
                 bbox_proximity = (x_gap < 30) and (y_gap < 30)
@@ -631,7 +421,6 @@ class YOLOConvLSTMBehaviorAnalyzer:
                         entry = self.pair_interactions[pair_key]
                         time_since_contact = now - entry["last_contact"]
 
-                        # THEFT / SNATCHING PATTERN (Pairwise)
                         if time_since_contact < 3.5:
                             is_fleeing = (max_v >= 130.0) or (abs(v1 - v2) > 70.0 and max_v > 95.0)
                             if (entry["had_scuffle"] or max_v > 110.0) and is_fleeing:
@@ -653,7 +442,6 @@ class YOLOConvLSTMBehaviorAnalyzer:
                         if time_since_contact > 6.0:
                             del self.pair_interactions[pair_key]
 
-        # Tracker-resilient Hotspot check: If any person is sprinting away from a recent scuffle hotspot
         for p in persons:
             p_spd = float(p.get("speed_px_s", 0.0))
             if p_spd >= 135.0:
@@ -684,44 +472,37 @@ class YOLOConvLSTMBehaviorAnalyzer:
         frame_h: int = 480,
         timestamp: Optional[float] = None,
         camera_frame: Optional[np.ndarray] = None,
+        det_version: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
-        Executes ConvLSTM spatiotemporal forward recurrence directly over raw camera frames
-        (independent of YOLO) and evaluates security zones and detections.
+        Executes ConvLSTM spatiotemporal forward recurrence and multi-class
+        human behavior analysis over detections.
         """
+        # Flexible calling conventions:  update(dets, 640, 480) | update(frame, dets) | update(camera_frame=f, detections=d)
+        if isinstance(camera_input, np.ndarray):
+            raw_frame, detections = camera_input, (detections if isinstance(detections, list) else [])
+        elif isinstance(camera_input, list):
+            raw_frame = camera_frame
+            if isinstance(detections, (int, float)):          # legacy positional call: update(dets, w, h)
+                frame_w, frame_h = int(detections), int(frame_w)
+            detections = camera_input
+        else:
+            raw_frame, detections = camera_frame, (detections or [])
+
+        # Several consumers (video, telemetry, fusion) read the same detections: process each
+        # detection set ONCE or the recurrent state/trajectories get corrupted by duplicates.
+        if (det_version is not None and det_version == self._last_det_version
+                and self._last_result is not None and (time.time() - self._last_result_wall) < 1.0):
+            return self._last_result
+
         t_start = time.perf_counter()
         now = timestamp if timestamp is not None else time.time()
         active_track_ids = set()
 
-        # Handle flexible calling conventions
-        if isinstance(camera_input, np.ndarray):
-            raw_frame = camera_input
-            active_dets = detections if detections is not None else []
-        elif isinstance(camera_input, list):
-            active_dets = camera_input
-            raw_frame = camera_frame
-        else:
-            raw_frame = camera_frame
-            active_dets = detections if detections is not None else []
-
-        # 1. Multi-channel Spatiotemporal Tensor (3 x 64 x 64) DIRECTLY FROM CAMERA FRAME
-        if raw_frame is not None:
-            x_tensor = self.extract_direct_camera_tensor(raw_frame)
-        else:
-            # Fallback if no camera visual frame passed (e.g. headless unit tests)
-            x_tensor = self.generate_spatiotemporal_tensor(active_dets, frame_w, frame_h)
-
-        # 2. 2D ConvLSTM Spatiotemporal Recurrence
-        self.h_state, self.c_state = self.convlstm.forward(x_tensor, self.h_state, self.c_state)
-
-        # Spatiotemporal activation energy across ConvLSTM hidden channels
-        h_abs = np.abs(self.h_state)
-        convlstm_energy = float(np.mean(h_abs)) * 8.5
-        norm_conv_energy = round(min(1.0, max(0.02, convlstm_energy)), 3)
-
-        # ConvLSTM spatiotemporal anomaly index (energy + spatial variance across grid)
-        spatial_variance = float(np.var(self.h_state)) * 25.0
-        spatiotemporal_anomaly = round(min(1.0, norm_conv_energy * 0.5 + spatial_variance * 0.5), 3)
+        # 1-2. Trained ConvLSTM: tensor -> next-frame prediction -> prediction-error anomaly score
+        an = self.anomaly.update(detections, frame_w, frame_h, now, camera_frame=raw_frame)
+        spatiotemporal_anomaly = an["score"]
+        norm_conv_energy = an["score"]   # kept for backward compatibility with M4/M5
 
         # 3. Analyze individual entities
         enriched_detections = []
@@ -732,7 +513,7 @@ class YOLOConvLSTMBehaviorAnalyzer:
         erratic_events = []
         max_speed = 0.0
 
-        for det in active_dets:
+        for det in detections:
             tid = det["track_id"]
             active_track_ids.add(tid)
             cx, cy = det["centroid"]
@@ -821,73 +602,130 @@ class YOLOConvLSTMBehaviorAnalyzer:
         fight_events = [{"details": fight_desc, "threat": 0.90}] if is_fight else []
 
         # -------------------------------------------------------------
-        # 4. Neural ConvLSTM Behavior Classification (End-to-End Neural Model)
+        # 4. Synthesize Scene-Level Primary Behavior Pattern
         # -------------------------------------------------------------
-        # Append current frame's spatiotemporal tensor to sliding memory buffer
-        self.sequence_buffer.append(x_tensor)
-        while len(self.sequence_buffer) < self.seq_len:
-            self.sequence_buffer.append(x_tensor)
-
-        seq_tensor = np.stack(list(self.sequence_buffer), axis=0)  # (16, 3, 64, 64)
-        t_infer_start = time.perf_counter()
-        net_pred = self.net.predict_sequence(seq_tensor)
-        convlstm_ms = round((time.perf_counter() - t_infer_start) * 1000.0, 2)
-
-        primary_behavior = net_pred["predicted_class"]
-        behavior_confidence = net_pred["confidence"]
-        class_probabilities = net_pred["probabilities"]
-        conv_heatmap = net_pred["feature_heatmap"]
-
-        # If test simulation override is active, apply test behavior
         if self.simulated_behavior_override and (now < self.simulated_override_expire):
             primary_behavior = self.simulated_behavior_override
-            behavior_confidence = 0.96
             behavior_summary = f"[TEST SIMULATION] {primary_behavior}"
+            behavior_confidence = 0.95
+            if primary_behavior == "THEFT_SNATCHING_ROBBERY":
+                theft_events = [{"details": "Simulated Phone/Valuable Snatching in progress", "threat": 0.94}]
+                is_theft = True
+                spatiotemporal_anomaly = 0.92
+            elif primary_behavior == "PHYSICAL_STRUGGLE_FIGHT":
+                fight_events = [{"details": "Simulated Physical Altercation / Brawl in progress", "threat": 0.90}]
+                is_fight = True
+                spatiotemporal_anomaly = 0.88
+            elif primary_behavior == "SUDDEN_FALL_COLLAPSE" and not fall_events:
+                fall_events.append({"track_id": 1, "aspect_ratio": 0.65})
+            elif primary_behavior == "RUNNING_FLEEING" and not running_events:
+                running_events.append({"track_id": 1, "speed_px_s": 195.0})
+            elif primary_behavior == "LOITERING_LINGERING" and not loitering_events:
+                loitering_events.append({"track_id": 1, "dwell_sec": 12.5})
+            elif primary_behavior == "ERRATIC_PACING" and not erratic_events:
+                erratic_events.append({"track_id": 1, "speed_px_s": 95.0})
+        elif is_theft:
+            primary_behavior = "THEFT_SNATCHING_ROBBERY"
+            behavior_summary = theft_desc or self.theft_event_details or "Robbery / Snatching: subject grabbed item and sprinting away"
+            behavior_confidence = 0.95
+            spatiotemporal_anomaly = max(spatiotemporal_anomaly, 0.92)
+        elif is_fight:
+            primary_behavior = "PHYSICAL_STRUGGLE_FIGHT"
+            behavior_summary = fight_desc or self.fight_event_details or "Physical Altercation: Subjects engaged in violent scuffle"
+            behavior_confidence = 0.91
+            spatiotemporal_anomaly = max(spatiotemporal_anomaly, 0.88)
+        elif len(fall_events) > 0:
+            primary_behavior = "SUDDEN_FALL_COLLAPSE"
+            behavior_summary = f"Subject #{fall_events[0]['track_id']} collapsed on floor (Aspect Ratio: {fall_events[0]['aspect_ratio']})"
+            behavior_confidence = 0.92
+        elif len(running_events) > 0:
+            primary_behavior = "RUNNING_FLEEING"
+            behavior_summary = f"High-speed sprint detected ({int(max_speed)} px/s) with rapid spatial dispersion"
+            behavior_confidence = 0.88
+        elif len(loitering_events) > 0 and len(intrusions) > 0:
+            primary_behavior = "LOITERING_LINGERING"
+            behavior_summary = f"Restricted zone loitering in {intrusions[0]['zone_name']} ({loitering_events[0]['dwell_sec']}s)"
+            behavior_confidence = 0.85
+        elif len(intrusions) > 0:
+            primary_behavior = "RESTRICTED_INTRUSION"
+            behavior_summary = f"Unauthorized entry into {intrusions[0]['zone_name']}"
+            behavior_confidence = 0.80
+        elif len(erratic_events) > 0:
+            primary_behavior = "ERRATIC_PACING"
+            behavior_summary = f"Erratic trajectory oscillation and pacing jitter detected ({int(max_speed)} px/s)"
+            behavior_confidence = 0.75
+        elif len(loitering_events) > 0:
+            primary_behavior = "LOITERING_LINGERING"
+            behavior_summary = f"Stationary dwell in perimeter for {loitering_events[0]['dwell_sec']}s"
+            behavior_confidence = 0.70
+        elif an["ready"] and spatiotemporal_anomaly >= self.anomaly_alert_thresh:
+            primary_behavior = "ANOMALOUS_MOTION"
+            behavior_summary = f"ConvLSTM: motion inconsistent with learned normal dynamics (anomaly {spatiotemporal_anomaly:.2f})"
+            behavior_confidence = round(min(0.95, 0.5 + 0.5 * spatiotemporal_anomaly), 2)
+        elif any(d.get("class_name") == "Person" for d in detections):
+            if max_speed > 20.0:
+                primary_behavior = "NORMAL_WALKING"
+                behavior_summary = f"Routine pedestrian movement ({int(max_speed)} px/s) with upright posture"
+                behavior_confidence = 0.90
+            else:
+                primary_behavior = "STATIONARY_IDLE"
+                behavior_summary = "Stationary authorized human presence without violation"
+                behavior_confidence = 0.88
         else:
-            behavior_summary = f"Neural ConvLSTM: {primary_behavior} ({behavior_confidence * 100:.1f}% confidence)"
+            primary_behavior = "SCENE_EMPTY_SECURE"
+            behavior_summary = "Scene empty. Zero human motion detected."
+            behavior_confidence = 0.99
 
-        # Set threat score directly according to the Neural Network's predicted class
-        NEURAL_THREAT_MAP = {
-            "THEFT_SNATCHING_ROBBERY": 0.94,
-            "PHYSICAL_STRUGGLE_FIGHT": 0.90,
-            "SUDDEN_FALL_COLLAPSE": 0.88,
-            "RUNNING_FLEEING": 0.72,
-            "RESTRICTED_INTRUSION": 0.65,
-            "LOITERING_LINGERING": 0.55,
-            "ERRATIC_PACING": 0.50,
-            "NORMAL_WALKING": 0.10,
-            "STATIONARY_IDLE": 0.05,
-            "SCENE_EMPTY_SECURE": 0.01,
-        }
-        base_threat = NEURAL_THREAT_MAP.get(primary_behavior, 0.10)
-        threat_score = round(min(1.0, base_threat * (0.6 + 0.4 * behavior_confidence)), 2)
-
-        # Spatiotemporal anomaly derived from neural anomaly probability mass
-        anomaly_mass = sum(class_probabilities.get(c, 0.0) for c in [
-            "THEFT_SNATCHING_ROBBERY", "PHYSICAL_STRUGGLE_FIGHT", "SUDDEN_FALL_COLLAPSE", "RUNNING_FLEEING", "RESTRICTED_INTRUSION"
-        ])
-        spatiotemporal_anomaly = round(float(anomaly_mass), 3)
-
-        convlstm_energy = round(float(np.mean(np.abs(conv_heatmap))), 3)
-
-        # Synthesize events for downstream rules matching the neural classification
-        theft_events = [{"details": behavior_summary, "threat": 0.94}] if primary_behavior == "THEFT_SNATCHING_ROBBERY" else []
-        fight_events = [{"details": behavior_summary, "threat": 0.90}] if primary_behavior == "PHYSICAL_STRUGGLE_FIGHT" else []
-        fall_events = [{"track_id": 1, "aspect_ratio": 0.65}] if primary_behavior == "SUDDEN_FALL_COLLAPSE" else []
-        running_events = [{"track_id": 1, "speed_px_s": max_speed}] if primary_behavior == "RUNNING_FLEEING" else []
-        erratic_events = [{"track_id": 1, "speed_px_s": max_speed}] if primary_behavior == "ERRATIC_PACING" else []
+        # Calculate Threat Score
+        threat_score = 0.05
+        if primary_behavior == "THEFT_SNATCHING_ROBBERY":
+            threat_score = 0.94
+        elif primary_behavior == "PHYSICAL_STRUGGLE_FIGHT":
+            threat_score = 0.90
+        elif primary_behavior == "SUDDEN_FALL_COLLAPSE":
+            threat_score = 0.88
+        elif primary_behavior == "RUNNING_FLEEING":
+            threat_score = 0.82 if len(intrusions) > 0 else 0.65
+        elif primary_behavior == "LOITERING_LINGERING" and len(intrusions) > 0:
+            threat_score = 0.75
+        elif primary_behavior == "RESTRICTED_INTRUSION":
+            threat_score = 0.60
+        elif primary_behavior == "ERRATIC_PACING":
+            threat_score = 0.45
+        elif primary_behavior == "LOITERING_LINGERING":
+            threat_score = 0.40
+        elif primary_behavior == "ANOMALOUS_MOTION":
+            threat_score = 0.50
+        elif primary_behavior in ["NORMAL_WALKING", "STATIONARY_IDLE"]:
+            threat_score = 0.10
 
         fused_threat = max(threat_score, spatiotemporal_anomaly * 0.4 + threat_score * 0.6)
+        convlstm_ms = (time.perf_counter() - t_start) * 1000.0
 
-        return {
+        # Optional experimental supervised classifier: reported, never used for decisions
+        class_probabilities, supervised = {}, {"enabled": self.net is not None}
+        if self.net is not None and raw_frame is not None:
+            self.sequence_buffer.append(self.extract_direct_camera_tensor(raw_frame))
+            while len(self.sequence_buffer) < self.seq_buffer_len:
+                self.sequence_buffer.append(self.sequence_buffer[-1])
+            pred = self.net.predict_sequence(np.stack(list(self.sequence_buffer), axis=0).astype(np.float32))
+            class_probabilities = pred["probabilities"]
+            supervised.update(predicted_class=pred["predicted_class"], confidence=pred["confidence"], advisory_only=True)
+
+        result = {
             "timestamp": now,
             "convlstm_ms": round(convlstm_ms, 2),
             "convlstm_energy": norm_conv_energy,
+            "convlstm_model_ms": an["latency_ms"],
+            "convlstm_trained": an["trained"],
+            "convlstm_ready": an["ready"],
+            "convlstm_input": self.anomaly.mode,
+            "class_probabilities": class_probabilities,
+            "supervised_net": supervised,
             "spatiotemporal_anomaly": spatiotemporal_anomaly,
             "primary_behavior": primary_behavior,
             "behavior_summary": behavior_summary,
             "behavior_confidence": round(behavior_confidence, 2),
-            "class_probabilities": class_probabilities,
             "threat_score": round(min(1.0, fused_threat), 2),
             "max_speed_px_s": round(max_speed, 1),
             "intrusions": intrusions,
@@ -899,9 +737,13 @@ class YOLOConvLSTMBehaviorAnalyzer:
             "erratic_events": erratic_events,
             "interaction_links": interaction_links,
             "enriched_detections": enriched_detections,
-            "heatmap": x_tensor[0],  # Spatial presence
-            "conv_heatmap": conv_heatmap,  # Recurrent hidden activation
+            "heatmap": an["presence"],  # ch0 of the ConvLSTM input
+            "conv_heatmap": an["error_map"],  # Prediction-error map, already scaled to 0..1
         }
+        self._last_det_version = det_version
+        self._last_result = result
+        self._last_result_wall = time.time()
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -1001,15 +843,15 @@ def draw_module2_hud(
 
     # 3. Picture-in-Picture: 2D ConvLSTM Recurrent Activation Heatmap (Bottom-Right)
     conv_heat = behavior_results.get("conv_heatmap", None)
-    if conv_heat is not None:
-        heat_norm = cv2.normalize(conv_heat, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+    if conv_heat is not None and behavior_results.get("convlstm_trained", False):
+        heat_norm = (np.clip(conv_heat, 0.0, 1.0) * 255).astype(np.uint8)   # fixed scale: red == clearly abnormal
         heat_color = cv2.applyColorMap(heat_norm, cv2.COLORMAP_JET)
         heat_resized = cv2.resize(heat_color, (100, 75), interpolation=cv2.INTER_NEAREST)
         pip_x = w - 110
         pip_y = h - 85
         canvas[pip_y:pip_y + 75, pip_x:pip_x + 100] = heat_resized
         cv2.rectangle(canvas, (pip_x, pip_y), (pip_x + 100, pip_y + 75), (0, 230, 180), 1)
-        cv2.putText(canvas, "ConvLSTM Memory", (pip_x, pip_y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (0, 230, 180), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "ConvLSTM Error Map", (pip_x, pip_y - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (0, 230, 180), 1, cv2.LINE_AA)
 
     # 4. Top Telemetry Bar with Real-Time Behavior Badge
     top_bar = canvas.copy()
@@ -1025,7 +867,7 @@ def draw_module2_hud(
     # Color code primary behavior in HUD
     if primary_beh in ["THEFT_SNATCHING_ROBBERY", "PHYSICAL_STRUGGLE_FIGHT", "SUDDEN_FALL_COLLAPSE", "RUNNING_FLEEING"]:
         beh_color = (0, 0, 255)
-    elif primary_beh in ["LOITERING_LINGERING", "RESTRICTED_INTRUSION", "ERRATIC_PACING"]:
+    elif primary_beh in ["LOITERING_LINGERING", "RESTRICTED_INTRUSION", "ERRATIC_PACING", "ANOMALOUS_MOTION"]:
         beh_color = (0, 165, 255)
     else:
         beh_color = (0, 230, 180)
@@ -1055,7 +897,7 @@ def draw_module2_hud(
 # ---------------------------------------------------------------------------
 # 5. Interactive Web Testbench (FastAPI on Port 8000)
 # ---------------------------------------------------------------------------
-app = FastAPI(title="Module 2 - YOLO -> ConvLSTM Spatiotemporal Behavior")
+app = FastAPI(title="Module 2 — YOLO -> ConvLSTM Spatiotemporal Behavior")
 
 STREAM: Optional[ZeroLagVideoStream] = None
 TRACKER: Optional[YOLOTrackerEngine] = None
@@ -1098,7 +940,8 @@ def mjpeg_generator():
         raw_dets = state.detections if hasattr(state, "detections") else state[0]
         inf_ms = state.inference_ms if hasattr(state, "inference_ms") else state[1]
 
-        b_data = ANALYZER.update(raw_dets, frame_w=frame.shape[1], frame_h=frame.shape[0])
+        b_data = ANALYZER.update(camera_frame=frame, detections=raw_dets, frame_w=frame.shape[1], frame_h=frame.shape[0],
+                                 det_version=getattr(state, "version", None))
 
         vis = draw_module2_hud(
             frame=frame,
@@ -1138,13 +981,17 @@ def get_telemetry():
     sfps = pkt.fps if pkt is not None else 0.0
     fw = frame.shape[1] if frame is not None else 640
     fh = frame.shape[0] if frame is not None else 480
-    b_data = ANALYZER.update(raw_dets, frame_w=fw, frame_h=fh)
+    b_data = ANALYZER.update(camera_frame=frame, detections=raw_dets, frame_w=fw, frame_h=fh,
+                             det_version=getattr(state, "version", None))
     return {
         "source": STREAM.source_label,
         "stream_fps": sfps,
         "yolo_ms": inf_ms,
         "convlstm_ms": b_data["convlstm_ms"],
         "convlstm_energy": b_data["convlstm_energy"],
+        "convlstm_trained": b_data["convlstm_trained"],
+        "convlstm_ready": b_data["convlstm_ready"],
+        "convlstm_input": b_data["convlstm_input"],
         "spatiotemporal_anomaly": b_data["spatiotemporal_anomaly"],
         "primary_behavior": b_data["primary_behavior"],
         "behavior_summary": b_data["behavior_summary"],
@@ -1190,7 +1037,8 @@ def simulate_behavior(mode: str = Query(...)):
 def switch_source(src: str = Query(...)):
     if STREAM is None or TRACKER is None:
         return {"ok": False}
-    TRACKER.model.predictor = None
+    TRACKER.reset_tracking()
+    ANALYZER.anomaly.reset()
     if src == "camera":
         ok = STREAM.open_source(0)
     else:
