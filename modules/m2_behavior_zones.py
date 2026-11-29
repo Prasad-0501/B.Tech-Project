@@ -156,19 +156,8 @@ class YOLOConvLSTMBehaviorAnalyzer:
         self.simulated_behavior_override: Optional[str] = None
         self.simulated_override_expire: float = 0.0
 
-        # Restricted Security Zones
-        self.zones: Dict[str, Dict[str, Any]] = {
-            "vault": {
-                "name": "Restricted Vault / Server Area",
-                "polygon": [[80, 100], [280, 100], [280, 420], [80, 420]],
-                "color": (0, 0, 240),  # Red
-            },
-            "perimeter": {
-                "name": "Perimeter Security Boundary",
-                "polygon": [[360, 80], [600, 80], [600, 420], [360, 420]],
-                "color": (0, 165, 255),  # Amber
-            },
-        }
+        # Restricted Security Zones (removed so camera view is clean and unobscured)
+        self.zones: Dict[str, Dict[str, Any]] = {}
 
     def extract_direct_camera_tensor(self, camera_frame: np.ndarray) -> np.ndarray:
         """3 x 64 x 64 tensor from the raw camera frame (gray, |I_t-I_t-1|, |I_t-I_t-3|) for the optional supervised net."""
