@@ -122,15 +122,22 @@ class MultiModalFusionEngine:
         loiterings = behavior_data.get("loitering_events", [])
         runnings = behavior_data.get("running_events", [])
 
-        behavior_desc = "Normal Movement"
-        if loiterings:
-            behavior_desc = f"Loitering in {loiterings[0]['zone_name']} ({loiterings[0]['dwell_sec']}s)"
+        if behavior_data.get("behavior_summary"):
+            behavior_desc = behavior_data["behavior_summary"]
+        elif loiterings:
+            zname = loiterings[0].get("zone_name", "Monitored Zone")
+            dsec = loiterings[0].get("dwell_sec", 0.0)
+            behavior_desc = f"Loitering in {zname} ({dsec:.1f}s)"
         elif intrusions:
-            behavior_desc = f"Zone Intrusion in {intrusions[0]['zone_name']}"
+            zname = intrusions[0].get("zone_name", "Restricted Area")
+            behavior_desc = f"Zone Intrusion in {zname}"
         elif runnings:
-            behavior_desc = f"High-Speed Running ({runnings[0]['speed_px_s']} px/s)"
+            spd = runnings[0].get("speed_px_s", 0.0)
+            behavior_desc = f"High-Speed Running ({spd:.0f} px/s)"
         elif has_weapon:
             behavior_desc = "Armed Entity Detected"
+        else:
+            behavior_desc = behavior_data.get("primary_behavior", "Normal Movement")
 
         # 6. Generate natural language incident summary (Edge Rule Reasoner)
         should_record = False

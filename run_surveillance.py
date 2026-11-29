@@ -96,64 +96,70 @@ def mjpeg_generator():
     encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 82]
 
     while True:
-        if STREAM is None or TRACKER is None or AUDIO_MGR is None:
+        try:
+            if STREAM is None or TRACKER is None or AUDIO_MGR is None:
+                time.sleep(0.02)
+                continue
+
+            pkt = STREAM.read()
+            if pkt is None or pkt.frame_id == last_fid:
+                time.sleep(0.005)
+                continue
+            last_fid = pkt.frame_id
+            frame = pkt.image
+            sfps = pkt.fps
+
+            # 1. Vision Detections
+            state = TRACKER.get_latest_state()
+            raw_dets = state.detections if hasattr(state, "detections") else state[0]
+            inf_ms = state.inference_ms if hasattr(state, "inference_ms") else state[1]
+
+            # 2. Spatiotemporal Behavior (ConvLSTM) - Fed directly with camera frame!
+            fw = frame.shape[1]
+            fh = frame.shape[0]
+            det_ver = getattr(state, "version", None)
+            b_data = BEHAVIOR.update(camera_frame=frame, detections=raw_dets, frame_w=fw, frame_h=fh, det_version=det_ver)
+
+            # 3. Audio AI (Google YAMNet)
+            a_data = AUDIO_MGR.get_state()
+
+            # 4. Multi-Modal Fusion Engine
+            fusion_res = FUSION.fuse(
+                visual_data={"detections": raw_dets},
+                behavior_data=b_data,
+                audio_data=a_data,
+            )
+            fusion_res["detections"] = raw_dets
+            fusion_res["b_data"] = b_data
+            LATEST_FUSION_RESULT = fusion_res
+
+            # 5. Draw Visual HUD
+            vis = draw_module2_hud(
+                frame=frame,
+                behavior_results=b_data,
+                zones=BEHAVIOR.zones,
+                source_label=STREAM.source_label,
+                stream_fps=sfps,
+                yolo_ms=inf_ms,
+            )
+
+            # 6. Automatic Snapshot Capture on Incident
+            if fusion_res.get("should_record", False):
+                snap_name = f"incident_{int(time.time())}.jpg"
+                snap_path = SNAPSHOTS_DIR / snap_name
+                cv2.imwrite(str(snap_path), vis)
+                FUSION.log_incident_to_db(fusion_res, snapshot_path=f"/snapshots/{snap_name}")
+
+            ret, jpg = cv2.imencode(".jpg", vis, encode_param)
+            if not ret:
+                continue
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
+            )
+        except Exception as gen_err:
             time.sleep(0.02)
             continue
-
-        pkt = STREAM.read()
-        if pkt is None or pkt.frame_id == last_fid:
-            time.sleep(0.005)
-            continue
-        last_fid = pkt.frame_id
-        frame = pkt.image
-        sfps = pkt.fps
-
-        # 1. Vision Detections
-        state = TRACKER.get_latest_state()
-        raw_dets = state.detections if hasattr(state, "detections") else state[0]
-        inf_ms = state.inference_ms if hasattr(state, "inference_ms") else state[1]
-
-        # 2. Spatiotemporal Behavior (ConvLSTM) - Fed directly with camera frame!
-        fw = frame.shape[1]
-        fh = frame.shape[0]
-        b_data = BEHAVIOR.update(camera_frame=frame, detections=raw_dets, frame_w=fw, frame_h=fh)
-
-        # 3. Audio AI (Google YAMNet)
-        a_data = AUDIO_MGR.get_state()
-
-        # 4. Multi-Modal Fusion Engine
-        fusion_res = FUSION.fuse(
-            visual_data={"detections": raw_dets},
-            behavior_data=b_data,
-            audio_data=a_data,
-        )
-        fusion_res["detections"] = raw_dets
-        LATEST_FUSION_RESULT = fusion_res
-
-        # 5. Draw Visual HUD
-        vis = draw_module2_hud(
-            frame=frame,
-            behavior_results=b_data,
-            zones=BEHAVIOR.zones,
-            source_label=STREAM.source_label,
-            stream_fps=sfps,
-            yolo_ms=inf_ms,
-        )
-
-        # 6. Automatic Snapshot Capture on Incident
-        if fusion_res.get("should_record", False):
-            snap_name = f"incident_{int(time.time())}.jpg"
-            snap_path = SNAPSHOTS_DIR / snap_name
-            cv2.imwrite(str(snap_path), vis)
-            FUSION.log_incident_to_db(fusion_res, snapshot_path=f"/snapshots/{snap_name}")
-
-        ret, jpg = cv2.imencode(".jpg", vis, encode_param)
-        if not ret:
-            continue
-        yield (
-            b"--frame\r\n"
-            b"Content-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
-        )
 
 
 @app.get("/video_feed")
@@ -178,6 +184,9 @@ def get_telemetry():
     inf_ms = state.inference_ms if hasattr(state, "inference_ms") else state[1]
     raw_dets = state.detections if hasattr(state, "detections") else state[0]
     a_data = AUDIO_MGR.get_state()
+    b_data = LATEST_FUSION_RESULT.get("b_data", {})
+    if not b_data and BEHAVIOR:
+        b_data = getattr(BEHAVIOR, "_last_result", {}) or {}
 
     return {
         "source": STREAM.source_label,
@@ -188,6 +197,17 @@ def get_telemetry():
         "top_sound": a_data.get("top_yamnet_class", "Silence"),
         "audio_category": a_data.get("surveillance_category", "Normal Ambient"),
         "audio_confidence": a_data.get("confidence", 0.98),
+        # ConvLSTM Spatiotemporal Outputs
+        "convlstm_behavior": b_data.get("primary_behavior", "NORMAL_WALKING"),
+        "convlstm_summary": b_data.get("behavior_summary", "Normal Movement"),
+        "convlstm_confidence": b_data.get("behavior_confidence", 0.95),
+        "convlstm_anomaly": b_data.get("spatiotemporal_anomaly", 0.05),
+        "convlstm_energy": b_data.get("convlstm_energy", 0.05),
+        "convlstm_ms": b_data.get("convlstm_ms", 1.5),
+        "convlstm_trained": b_data.get("convlstm_trained", True),
+        "convlstm_ready": b_data.get("convlstm_ready", True),
+        "convlstm_input": b_data.get("convlstm_input", "camera"),
+        # Fusion scores
         "fused_threat": LATEST_FUSION_RESULT.get("threat_level", "NORMAL"),
         "fused_score": LATEST_FUSION_RESULT.get("fused_score", 0.05),
         "visual_score": LATEST_FUSION_RESULT.get("visual_score", 0.05),
@@ -331,6 +351,27 @@ def index_page():
         </div>
       </div>
 
+      <!-- ConvLSTM Spatiotemporal Anomaly Channel -->
+      <div class="card">
+        <div class="card-title">
+          <span>🧠 ConvLSTM Spatiotemporal Anomaly Engine (Next-Frame Error)</span>
+          <span id="clstmInputBadge" style="color:var(--accent);font-size:11px;text-transform:none;">Mode: Camera Direct (64×64)</span>
+        </div>
+        <div class="meter-container" style="margin-top:0;margin-bottom:0;">
+          <div style="display:flex;justify-content:space-between;font-size:12px;">
+            <span>Spatiotemporal Anomaly Score: <b id="clstmScoreVal">0.05</b></span>
+            <span>Predicted State: <b id="clstmBehaviorBadge" style="color:var(--accent);">NORMAL_WALKING</b></span>
+          </div>
+          <div class="meter-bar">
+            <div class="meter-fill" id="clstmMeterFill" style="background:linear-gradient(90deg, #00e5a3, #f59e0b, #ef4444);width:5%;"></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;margin-top:8px;">
+            <span>Summary: <b id="clstmSummaryText" style="color:#cbd5e1;">Normal Dynamics</b></span>
+            <span id="clstmStatsText">1.5 ms | Energy: 0.05</span>
+          </div>
+        </div>
+      </div>
+
       <!-- Audio Anomaly Controls -->
       <div class="card">
         <div class="card-title">Acoustic Anomaly Channel (Google YAMNet AudioSet)</div>
@@ -410,6 +451,26 @@ setInterval(async () => {{
     // Mic meter
     const pct = Math.max(0, Math.min(100, ((d.audio_db + 80) / 80) * 100));
     document.getElementById('meterFill').style.width = pct + '%';
+
+    // ConvLSTM Anomaly Meter & Telemetry
+    const anomVal = typeof d.convlstm_anomaly === 'number' ? d.convlstm_anomaly : 0.05;
+    document.getElementById('clstmScoreVal').innerText = anomVal.toFixed(2);
+    document.getElementById('clstmBehaviorBadge').innerText = d.convlstm_behavior || 'NORMAL_WALKING';
+    document.getElementById('clstmSummaryText').innerText = d.convlstm_summary || 'Normal Dynamics';
+    document.getElementById('clstmStatsText').innerText = (d.convlstm_ms || 0).toFixed(1) + ' ms | Energy: ' + (d.convlstm_energy || 0).toFixed(2);
+    document.getElementById('clstmInputBadge').innerText = 'Mode: ' + (d.convlstm_input === 'camera' ? 'Camera Direct (64×64)' : 'YOLO Track Detections');
+
+    const clstmPct = Math.max(0, Math.min(100, anomVal * 100));
+    document.getElementById('clstmMeterFill').style.width = clstmPct + '%';
+
+    const clBadge = document.getElementById('clstmBehaviorBadge');
+    if (anomVal >= 0.80 || ['THEFT_SNATCHING_ROBBERY', 'PHYSICAL_STRUGGLE_FIGHT', 'SUDDEN_FALL_COLLAPSE'].includes(d.convlstm_behavior)) {{
+      clBadge.style.color = '#ef4444';
+    }} else if (anomVal >= 0.50 || ['LOITERING_LINGERING', 'RESTRICTED_INTRUSION', 'ERRATIC_PACING', 'ANOMALOUS_MOTION'].includes(d.convlstm_behavior)) {{
+      clBadge.style.color = '#f59e0b';
+    }} else {{
+      clBadge.style.color = '#00e5a3';
+    }}
 
     // Fusion metrics
     document.getElementById('fusedScore').innerText = d.fused_score.toFixed(2);

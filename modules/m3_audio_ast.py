@@ -302,22 +302,26 @@ class AudioStreamManager:
         return True
 
     def _mic_worker(self):
-        try:
-            block_len = int(self.sr * 0.25)
-            with sd.InputStream(samplerate=self.sr, channels=1, dtype="float32", blocksize=block_len) as stream:
-                window = np.zeros(self.chunk_size, dtype=np.float32)
-                while self.running:
-                    chunk, _ = stream.read(block_len)
-                    data = chunk.flatten()
-                    window = np.roll(window, -len(data))
-                    window[-len(data):] = data
+        block_len = int(self.sr * 0.25)
+        while self.running:
+            try:
+                with sd.InputStream(samplerate=self.sr, channels=1, dtype="float32", blocksize=block_len) as stream:
+                    window = np.zeros(self.chunk_size, dtype=np.float32)
+                    while self.running:
+                        try:
+                            chunk, overflowed = stream.read(block_len)
+                            data = chunk.flatten()
+                            window = np.roll(window, -len(data))
+                            window[-len(data):] = data
 
-                    res = self.classifier.predict(window, sr=self.sr)
-                    with self.lock:
-                        self.latest_result = res
-                    time.sleep(0.10)
-        except Exception as exc:
-            print(f"[Module 3] Mic streaming error: {exc}", flush=True)
+                            res = self.classifier.predict(window, sr=self.sr)
+                            with self.lock:
+                                self.latest_result = res
+                        except Exception as inner_exc:
+                            time.sleep(0.05)
+            except Exception as exc:
+                print(f"[Module 3] Mic streaming warning (auto-reconnecting): {exc}", flush=True)
+                time.sleep(1.0)
 
     def load_audio_file(self, wav_path: Path) -> bool:
         self.stop()
