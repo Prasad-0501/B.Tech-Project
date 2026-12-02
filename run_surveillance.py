@@ -197,6 +197,10 @@ def get_telemetry():
         "top_sound": a_data.get("top_yamnet_class", "Silence"),
         "audio_category": a_data.get("surveillance_category", "Normal Ambient"),
         "audio_confidence": a_data.get("confidence", 0.98),
+        "voice_detected": a_data.get("voice_detected", False),
+        "voice_status": a_data.get("voice_status", "Silent / Ambient"),
+        "dominant_hz": a_data.get("dominant_hz", 0.0),
+        "mic_muted": a_data.get("mic_muted", False),
         # ConvLSTM Spatiotemporal Outputs
         "convlstm_behavior": b_data.get("primary_behavior", "NORMAL_WALKING"),
         "convlstm_summary": b_data.get("behavior_summary", "Normal Movement"),
@@ -374,7 +378,10 @@ def index_page():
 
       <!-- Audio Anomaly Controls -->
       <div class="card">
-        <div class="card-title">Acoustic Anomaly Channel (Google YAMNet AudioSet)</div>
+        <div class="card-title">
+          <span>Acoustic Anomaly Channel (Google YAMNet AudioSet)</span>
+          <span id="audioSrcBadge" style="color:var(--accent);font-size:11px;text-transform:none;">Mic</span>
+        </div>
         <div class="controls-bar" style="margin-top:0;">
           <button class="btn btn-primary" onclick="switchAudio('mic')">🎙️ Live Laptop Mic</button>
           {audio_buttons}
@@ -386,6 +393,10 @@ def index_page():
           </div>
           <div class="meter-bar">
             <div class="meter-fill" id="meterFill" style="background:linear-gradient(90deg, #00e5a3, #f59e0b, #ef4444);"></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;margin-top:8px;">
+            <span>Voice / VAD: <b id="voiceStatusText" style="color:#cbd5e1;">Silent / Ambient</b></span>
+            <span id="pitchHzText">Pitch: 0 Hz</span>
           </div>
         </div>
       </div>
@@ -447,6 +458,17 @@ setInterval(async () => {{
     document.getElementById('srcLabel').innerText = d.source;
     document.getElementById('dbVal').innerText = d.audio_db + ' dB';
     document.getElementById('topSound').innerText = d.top_sound + ' (' + d.audio_category + ')';
+    document.getElementById('audioSrcBadge').innerText = d.audio_source || 'Mic';
+    document.getElementById('pitchHzText').innerText = 'Pitch: ' + Math.round(d.dominant_hz || 0) + ' Hz';
+    const vsEl = document.getElementById('voiceStatusText');
+    vsEl.innerText = d.voice_status || 'Silent / Ambient';
+    if (d.mic_muted) {{
+      vsEl.style.color = '#ef4444';
+    }} else if (d.voice_detected) {{
+      vsEl.style.color = '#00e5a3';
+    }} else {{
+      vsEl.style.color = '#cbd5e1';
+    }}
 
     // Mic meter
     const pct = Math.max(0, Math.min(100, ((d.audio_db + 80) / 80) * 100));

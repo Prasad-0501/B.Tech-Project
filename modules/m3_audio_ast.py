@@ -146,8 +146,8 @@ class YAMNetAudioClassifier:
             dominant_hz = 0.0
             centroid_hz = 0.0
 
-        # Quiet room gate: if sound is below -48 dB, it is normal quiet ambient
-        if db_level < -48.0:
+        # Quiet room gate: if sound is below -56 dB, it is normal quiet ambient
+        if db_level < -56.0:
             return {
                 "top_yamnet_class": "Silence",
                 "surveillance_category": "Normal Ambient / Environment",
@@ -158,6 +158,7 @@ class YAMNetAudioClassifier:
                 "spectral_centroid_hz": 0.0,
                 "voice_detected": False,
                 "voice_status": "Silent / Ambient",
+                "mic_muted": False,
                 "top_predictions": [
                     {"class": "Silence", "prob": 0.98, "category": "Normal Ambient", "threat": 0.05, "color": "#00e5a3"},
                     {"class": "Inside, small room", "prob": 0.01, "category": "Normal Ambient", "threat": 0.05, "color": "#00e5a3"},
@@ -219,9 +220,9 @@ class YAMNetAudioClassifier:
 
         # Voice Activity Detection (VAD) & Human Speech Discrimination
         speech_prob = next((p["prob"] for p in top_preds if "Speech" in p["category"] or "Voice" in p["category"]), 0.0)
-        is_speech_class = speech_prob > 0.15 or ("Speech" in best["category"] or "Voice" in best["category"])
+        is_speech_class = speech_prob > 0.12 or ("Speech" in best["category"] or "Voice" in best["category"])
         is_speech_pitch = (80.0 <= dominant_hz <= 420.0) and (250.0 <= centroid_hz <= 3400.0)
-        is_active_audio = db_level > -45.0
+        is_active_audio = db_level > -54.0
 
         voice_detected = (is_speech_class or is_speech_pitch) and is_active_audio and (threat_score < 0.85)
 
@@ -232,7 +233,7 @@ class YAMNetAudioClassifier:
                 threat_score = 0.05
         elif threat_score >= 0.70:
             voice_status = f"Acoustic Threat: {best['class']} ({int(dominant_hz)} Hz)"
-        elif db_level > -48.0:
+        elif db_level > -56.0:
             voice_status = f"Ambient Sound: {best['class']} ({int(dominant_hz)} Hz)"
         else:
             voice_status = "Silent / Inactive"
@@ -247,6 +248,7 @@ class YAMNetAudioClassifier:
             "spectral_centroid_hz": centroid_hz,
             "voice_detected": voice_detected,
             "voice_status": voice_status,
+            "mic_muted": False,
             "top_predictions": top_preds,
             "inference_ms": inference_ms,
         }
@@ -280,6 +282,7 @@ class AudioStreamManager:
             "spectral_centroid_hz": 0.0,
             "voice_detected": False,
             "voice_status": "Silent / Ambient",
+            "mic_muted": False,
             "top_predictions": [],
             "inference_ms": 1.0,
         }
@@ -302,23 +305,65 @@ class AudioStreamManager:
         return True
 
     def _mic_worker(self):
-        block_len = int(self.sr * 0.25)
         while self.running:
             try:
-                with sd.InputStream(samplerate=self.sr, channels=1, dtype="float32", blocksize=block_len) as stream:
+                try:
+                    dev_info = sd.query_devices(kind="input")
+                    dev_name = str(dev_info.get("name", "Default Mic"))
+                    native_sr = int(dev_info.get("default_samplerate", self.sr))
+                except Exception:
+                    dev_name = "Default Mic"
+                    native_sr = self.sr
+
+                # Prefer 16 kHz directly, otherwise capture at native sample rate and resample
+                capture_sr = self.sr
+                try:
+                    sd.check_input_settings(samplerate=self.sr, channels=1, dtype="float32")
+                except Exception:
+                    capture_sr = native_sr
+
+                block_len = max(256, int(capture_sr * 0.25))
+                self.current_source = f"LIVE MIC ({dev_name[:28]})"
+                print(f"[Module 3] Mic stream opening: '{dev_name}' @ {capture_sr} Hz", flush=True)
+
+                zero_streak = 0
+                warned_mute = False
+                with sd.InputStream(samplerate=capture_sr, channels=1, dtype="float32", blocksize=block_len) as stream:
                     window = np.zeros(self.chunk_size, dtype=np.float32)
                     while self.running:
                         try:
-                            chunk, overflowed = stream.read(block_len)
-                            data = chunk.flatten()
-                            window = np.roll(window, -len(data))
-                            window[-len(data):] = data
+                            chunk, _overflowed = stream.read(block_len)
+                        except Exception as read_exc:
+                            print(f"[Module 3] Mic read interrupted (reconnecting): {read_exc}", flush=True)
+                            break  # Break inner loop to re-open InputStream cleanly
 
-                            res = self.classifier.predict(window, sr=self.sr)
-                            with self.lock:
-                                self.latest_result = res
-                        except Exception as inner_exc:
-                            time.sleep(0.05)
+                        data = chunk.flatten().astype(np.float32)
+                        if capture_sr != self.sr and len(data) > 1:
+                            target_len = max(1, int(round(len(data) * self.sr / float(capture_sr))))
+                            x_old = np.linspace(0.0, 1.0, len(data), endpoint=False)
+                            x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
+                            data = np.interp(x_new, x_old, data).astype(np.float32)
+
+                        window = np.roll(window, -len(data))
+                        window[-len(data):] = data
+
+                        peak_amp = float(np.max(np.abs(data))) if len(data) else 0.0
+                        if peak_amp <= 4e-5:
+                            zero_streak += 1
+                        else:
+                            zero_streak = 0
+                            warned_mute = False
+
+                        res = self.classifier.predict(window, sr=self.sr)
+                        if zero_streak >= 4:
+                            res["mic_muted"] = True
+                            res["voice_status"] = "Mic Muted / Zero Signal (Check Windows Mic Mute)"
+                            if not warned_mute:
+                                print("[Module 3] WARNING: Microphone is delivering pure zero signal (Windows/Hardware Mute ON).", flush=True)
+                                warned_mute = True
+
+                        with self.lock:
+                            self.latest_result = res
             except Exception as exc:
                 print(f"[Module 3] Mic streaming warning (auto-reconnecting): {exc}", flush=True)
                 time.sleep(1.0)
