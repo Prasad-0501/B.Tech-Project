@@ -196,27 +196,57 @@ class MultiModalFusionEngine:
             )
 
     def log_incident_to_db(self, incident_data: Dict[str, Any], snapshot_path: Optional[str] = None):
-        """Saves incident into SQLite."""
+        """Saves incident into SQLite (compatible with both M4 and M5 schemas)."""
         try:
             conn = sqlite3.connect(str(DB_PATH))
             cursor = conn.cursor()
-            cursor.execute("""
-                INSERT INTO incidents (
-                    timestamp, threat_level, fused_score, visual_score, audio_score,
-                    behavior_type, audio_class, detected_entities, llm_summary, snapshot_path
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(incident_data["timestamp"])),
-                incident_data["threat_level"],
-                incident_data["fused_score"],
-                incident_data["visual_score"],
-                incident_data["audio_score"],
-                incident_data["behavior_desc"],
-                incident_data["top_sound"],
-                json.dumps(incident_data.get("detections", [])),
-                incident_data["summary"],
-                snapshot_path,
-            ))
+            cols = {row[1] for row in cursor.execute("PRAGMA table_info(incidents)").fetchall()}
+            ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(incident_data["timestamp"]))
+
+            if "llm_summary" in cols:
+                cursor.execute("""
+                    INSERT INTO incidents (
+                        timestamp, threat_level, fused_score, visual_score, audio_score,
+                        behavior_type, audio_class, detected_entities, llm_summary, snapshot_path
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    ts_str,
+                    incident_data["threat_level"],
+                    incident_data["fused_score"],
+                    incident_data["visual_score"],
+                    incident_data["audio_score"],
+                    incident_data["behavior_desc"],
+                    incident_data["top_sound"],
+                    json.dumps(incident_data.get("detections", [])),
+                    incident_data["summary"],
+                    snapshot_path,
+                ))
+            elif "llm_reasoning" in cols:
+                telemetry = {
+                    "visual_score": incident_data.get("visual_score", 0.05),
+                    "audio_score": incident_data.get("audio_score", 0.05),
+                    "behavior_score": incident_data.get("behavior_score", 0.05),
+                    "behavior_desc": incident_data.get("behavior_desc", ""),
+                    "top_sound": incident_data.get("top_sound", ""),
+                    "detections": incident_data.get("detections", []),
+                }
+                cursor.execute("""
+                    INSERT INTO incidents (
+                        timestamp, threat_level, fused_score, trust_score, action_executed,
+                        fallback_triggered, latency_ms, structured_telemetry, llm_reasoning, snapshot_path
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    ts_str,
+                    incident_data["threat_level"],
+                    incident_data["fused_score"],
+                    1.0,
+                    incident_data.get("behavior_desc", "SECURITY_ALERT"),
+                    0,
+                    0.0,
+                    json.dumps(telemetry),
+                    incident_data["summary"],
+                    snapshot_path,
+                ))
             conn.commit()
             conn.close()
         except Exception as e:

@@ -546,7 +546,7 @@ setInterval(async () => {{
             <span style="color:${{inc.threat_level==='CRITICAL'?'#ef4444':'#f59e0b'}};">${{inc.threat_level}} (${{inc.fused_score.toFixed(2)}})</span>
             <span style="color:#64748b;font-size:11px;">${{inc.timestamp.split(' ')[1]}}</span>
           </div>
-          <div style="font-size:11px;color:#cbd5e1;margin-top:2px;">${{inc.llm_summary}}</div>
+          <div style="font-size:11px;color:#cbd5e1;margin-top:2px;">${{inc.llm_summary || inc.llm_reasoning || inc.behavior_type || 'Security Event'}}</div>
         </div>
       </div>
     `).join('');
