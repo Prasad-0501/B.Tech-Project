@@ -102,12 +102,21 @@ class LLMCognitiveDispatcher:
             torch.set_num_threads(2)
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
-            self.tokenizer = AutoTokenizer.from_pretrained(self.MODEL_ID)
-            self.model = AutoModelForCausalLM.from_pretrained(
-                self.MODEL_ID,
-                dtype=torch.float32,
-                low_cpu_mem_usage=True,
-            )
+            try:
+                self.tokenizer = AutoTokenizer.from_pretrained(self.MODEL_ID, local_files_only=True)
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    self.MODEL_ID,
+                    dtype=torch.float32,
+                    low_cpu_mem_usage=True,
+                    local_files_only=True,
+                )
+            except Exception:
+                self.tokenizer = AutoTokenizer.from_pretrained(self.MODEL_ID)
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    self.MODEL_ID,
+                    dtype=torch.float32,
+                    low_cpu_mem_usage=True,
+                )
             self.model.eval()
             self.is_ready = True
             print("[Module 5] Cognitive LLM loaded in memory and ready for reasoning!", flush=True)
@@ -138,15 +147,42 @@ class LLMCognitiveDispatcher:
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 return res, latency_ms
 
+    PERMITTED_ACTIONS = {
+        "MONITOR_ONLY",
+        "ISSUE_INTERCOM_WARNING",
+        "DISPATCH_SECURITY_PATROL",
+        "TRIGGER_EMERGENCY_SIREN_PROTOCOL",
+        "ALERT_SECURITY_THEFT_IN_PROGRESS_AND_INTERCEPT_FLEEING_SUSPECT",
+        "LOCK_SECTOR_DOORS_AND_SOUND_ALARM",
+        "LOCKDOWN_ALL_SECTORS_AND_DISPATCH_ARMED_SECURITY",
+    }
+
     def _run_neural_reasoning(self, telemetry: Dict[str, Any], threat_score: float, rule_id: str) -> Dict[str, Any]:
+        convlstm_view = {
+            "behavior": telemetry.get("convlstm_behavior", "NORMAL_WALKING"),
+            "spatiotemporal_anomaly": telemetry.get("spatiotemporal_anomaly", 0.0),
+            "energy": telemetry.get("convlstm_energy", 0.0),
+            "summary": telemetry.get("behavior_summary", ""),
+        }
+        yamnet_view = {
+            "top_sound": telemetry.get("audio_event", "Silence"),
+            "category": telemetry.get("audio_category", "Normal Ambient"),
+            "db_level": telemetry.get("audio_db", -65.0),
+            "dominant_hz": telemetry.get("dominant_hz", 0.0),
+            "voice_detected": telemetry.get("voice_detected", False),
+        }
         prompt = (
-            f"You are the Chief Security Dispatcher AI. Evaluate this live surveillance sensory report:\n"
-            f"Sensory Telemetry JSON: {json.dumps(telemetry)}\n"
-            f"Fused Threat Score: {threat_score:.2f} | Pre-Rule: {rule_id}\n\n"
-            f"Analyze the sensory correlation and generate human-like cognitive reasoning.\n"
+            f"You are the Chief Security Dispatcher AI. Evaluate the live outputs of ConvLSTM and Google YAMNet:\n"
+            f"1. ConvLSTM Output: {json.dumps(convlstm_view)}\n"
+            f"2. Google YAMNet Output: {json.dumps(yamnet_view)}\n"
+            f"3. Full Telemetry JSON: {json.dumps(telemetry)}\n"
+            f"Fused Threat Score: {threat_score:.2f} | Triggered Rule: {rule_id}\n\n"
+            f"Correlate the ConvLSTM motion/behavior output and Google YAMNet acoustic output, then decide the action.\n"
             f"Respond ONLY in valid JSON with this exact schema:\n"
             f'{{"incident_type": "...", "human_reasoning": "...", "decided_action": "...", "dispatch_brief": "..."}}\n'
-            f"Permitted actions: 'MONITOR_ONLY', 'ISSUE_INTERCOM_WARNING', 'DISPATCH_SECURITY_PATROL', 'LOCK_SECTOR_DOORS_AND_SOUND_ALARM', 'LOCKDOWN_ALL_SECTORS_AND_DISPATCH_ARMED_SECURITY'."
+            f"Permitted actions: 'MONITOR_ONLY', 'ISSUE_INTERCOM_WARNING', 'DISPATCH_SECURITY_PATROL', "
+            f"'TRIGGER_EMERGENCY_SIREN_PROTOCOL', 'ALERT_SECURITY_THEFT_IN_PROGRESS_AND_INTERCEPT_FLEEING_SUSPECT', "
+            f"'LOCK_SECTOR_DOORS_AND_SOUND_ALARM', 'LOCKDOWN_ALL_SECTORS_AND_DISPATCH_ARMED_SECURITY'."
         )
 
         messages = [
@@ -159,7 +195,7 @@ class LLMCognitiveDispatcher:
         with torch.inference_mode():
             outputs = self.model.generate(
                 **inputs,
-                max_new_tokens=120,
+                max_new_tokens=140,
                 do_sample=False,
             )
         raw_output = self.tokenizer.decode(outputs[0][len(inputs.input_ids[0]):], skip_special_tokens=True).strip()
@@ -171,6 +207,22 @@ class LLMCognitiveDispatcher:
             try:
                 parsed = json.loads(raw_output[start:end + 1])
                 if isinstance(parsed, dict) and "decided_action" in parsed:
+                    fb = self._deterministic_fallback(telemetry, threat_score, rule_id)
+                    raw_act = str(parsed.get("decided_action", "")).strip().upper()
+                    if raw_act not in self.PERMITTED_ACTIONS:
+                        parsed["decided_action"] = fb["decided_action"]
+                    else:
+                        parsed["decided_action"] = raw_act
+                    if not parsed.get("incident_type") or (
+                        threat_score < 0.25
+                        and parsed["decided_action"] == "MONITOR_ONLY"
+                        and ("breach" in str(parsed.get("incident_type", "")).lower() or "theft" in str(parsed.get("incident_type", "")).lower())
+                    ):
+                        parsed["incident_type"] = fb["incident_type"]
+                    if not parsed.get("human_reasoning"):
+                        parsed["human_reasoning"] = fb["human_reasoning"]
+                    if not parsed.get("dispatch_brief"):
+                        parsed["dispatch_brief"] = fb["dispatch_brief"]
                     return parsed
             except Exception:
                 pass
@@ -223,12 +275,26 @@ class LLMCognitiveDispatcher:
                 "decided_action": "DISPATCH_SECURITY_PATROL",
                 "dispatch_brief": f"Security Officer: intercept sprinting subject in sector {zone}. Intercept before perimeter exit.",
             }
-        elif threat_score >= 0.70 or "Glass" in audio_cat or "Scream" in audio_cat:
+        elif threat_score >= 0.70 or "Glass" in audio_cat or "Scream" in audio_cat or "Siren" in audio_cat:
+            if "Siren" in audio_cat:
+                return {
+                    "incident_type": "EMERGENCY_SIREN_ALARM_ACTIVE",
+                    "human_reasoning": f"Google YAMNet detected facility security siren ({audio_event}, {dominant_hz} Hz) alongside ConvLSTM state ({conv_beh}).",
+                    "decided_action": "TRIGGER_EMERGENCY_SIREN_PROTOCOL",
+                    "dispatch_brief": "Security siren detected by Acoustic AI. Verify emergency status and alert security patrol.",
+                }
             return {
                 "incident_type": "FORCED_ENTRY_DISTURBANCE",
-                "human_reasoning": f"Sensory anomalies detected ({audio_event}) near {zone}. The temporal coincidence indicates potential forced perimeter intrusion.",
+                "human_reasoning": f"Sensory anomalies detected ({audio_event}) alongside ConvLSTM ({conv_beh}). The temporal coincidence indicates potential disturbance.",
                 "decided_action": "DISPATCH_SECURITY_PATROL",
-                "dispatch_brief": f"Security Officer: inspect {zone} immediately. Report physical boundary integrity.",
+                "dispatch_brief": "Security Officer: inspect monitored camera sector immediately and report status.",
+            }
+        elif conv_beh == "ANOMALOUS_MOTION" or anomaly_score >= 0.80:
+            return {
+                "incident_type": "CONVLSTM_SPATIOTEMPORAL_ANOMALY",
+                "human_reasoning": f"ConvLSTM next-frame predictor flagged abnormal motion (score {anomaly_score:.2f}: {beh_summary}) while YAMNet reports {audio_event}.",
+                "decided_action": "ISSUE_INTERCOM_WARNING",
+                "dispatch_brief": "Unusual motion pattern detected by ConvLSTM. Inspect live feed and issue intercom warning if needed.",
             }
         elif conv_beh == "ERRATIC_PACING" or rule_id.startswith("R14"):
             return {
@@ -346,10 +412,10 @@ app.mount("/snapshots", StaticFiles(directory=str(SNAPSHOTS_DIR)), name="snapsho
 
 STREAM: Optional[ZeroLagVideoStream] = None
 TRACKER: Optional[YOLOTrackerEngine] = None
-BEHAVIOR: YOLOConvLSTMBehaviorAnalyzer = YOLOConvLSTMBehaviorAnalyzer()
+BEHAVIOR: Optional[YOLOConvLSTMBehaviorAnalyzer] = None
 AUDIO_MGR: Optional[AudioStreamManager] = None
 FUSION: RuleBasedFusionEngine = RuleBasedFusionEngine()
-DISPATCHER: DispatcherPipeline = DispatcherPipeline()
+DISPATCHER: Optional[DispatcherPipeline] = None
 
 LATEST_TELEMETRY: Dict[str, Any] = {}
 LATEST_FUSION_RESULT: Dict[str, Any] = {"fused_score": 0.05, "rule_id": "R17_SECURE_AMBIENT_BASELINE", "threat_level": "NORMAL"}
@@ -368,11 +434,13 @@ LATEST_DISPATCH_RESULT: Dict[str, Any] = {
 
 @app.on_event("startup")
 def on_startup():
-    global STREAM, TRACKER, AUDIO_MGR
+    global STREAM, TRACKER, BEHAVIOR, AUDIO_MGR, DISPATCHER
     print("=" * 72, flush=True)
     print("  MODULE 5: LLM COGNITIVE DISPATCHER & HUMAN REASONER ACTIVE", flush=True)
     print("  Mission Control: http://127.0.0.1:8000", flush=True)
     print("=" * 72, flush=True)
+    BEHAVIOR = YOLOConvLSTMBehaviorAnalyzer()
+    DISPATCHER = DispatcherPipeline()
     STREAM = ZeroLagVideoStream(source=0, width=640, height=480)
     TRACKER = YOLOTrackerEngine(conf_threshold=0.45, imgsz=416)
     TRACKER.start_async_worker(STREAM)
@@ -382,7 +450,8 @@ def on_startup():
 
 @app.on_event("shutdown")
 def on_shutdown():
-    DISPATCHER.stop_worker()
+    if DISPATCHER:
+        DISPATCHER.stop_worker()
     if TRACKER:
         TRACKER.stop_async_worker()
     if STREAM:

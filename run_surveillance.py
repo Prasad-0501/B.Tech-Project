@@ -6,6 +6,7 @@ Integrates:
   - Module 2: Spatial Heatmap Projection & 2D ConvLSTM Spatiotemporal Behavior
   - Module 3: Google YAMNet Audio AI (AudioSet 521 Classes)
   - Module 4: Multi-Modal Fusion, Cross-Modal Synergy & SQLite Evidence Logger
+  - Module 5: On-Device Cognitive LLM (takes ConvLSTM + YAMNet outputs -> decides action)
 
 Mission Control: http://127.0.0.1:8000
 """
@@ -34,6 +35,8 @@ from modules.m1_yolo_tracker import ZeroLagVideoStream, YOLOTrackerEngine, CLASS
 from modules.m2_behavior_zones import YOLOConvLSTMBehaviorAnalyzer, draw_module2_hud
 from modules.m3_audio_ast import AudioStreamManager, AUDIO_SAMPLES_DIR
 from modules.m4_fusion_engine import MultiModalFusionEngine, SNAPSHOTS_DIR
+from modules.m4_rule_fusion import RuleBasedFusionEngine
+from modules.m5_llm_dispatcher import LLMCognitiveDispatcher
 
 app = FastAPI(title="SmartGuard Multi-Modal Edge AI Surveillance")
 
@@ -46,6 +49,11 @@ TRACKER: Optional[YOLOTrackerEngine] = None
 BEHAVIOR: YOLOConvLSTMBehaviorAnalyzer = YOLOConvLSTMBehaviorAnalyzer()
 AUDIO_MGR: Optional[AudioStreamManager] = None
 FUSION: MultiModalFusionEngine = MultiModalFusionEngine()
+RULE_ENGINE: RuleBasedFusionEngine = RuleBasedFusionEngine()
+LLM_DISPATCHER: Optional[LLMCognitiveDispatcher] = None
+LLM_LOCK = threading.Lock()
+LLM_WORKER_RUNNING = False
+LLM_THREAD: Optional[threading.Thread] = None
 
 LATEST_FUSION_RESULT: Dict[str, Any] = {
     "threat_level": "NORMAL",
@@ -59,26 +67,158 @@ LATEST_FUSION_RESULT: Dict[str, Any] = {
     "audio_cat": "Normal Ambient",
 }
 
+LATEST_LLM_STATE: Dict[str, Any] = {
+    "telemetry": {},
+    "fused_score": 0.05,
+    "rule_id": "R17_SECURE_AMBIENT_BASELINE",
+    "threat_level": "NORMAL",
+}
+
+LATEST_LLM_DECISION: Dict[str, Any] = {
+    "incident_type": "PERIMETER_SECURE_BASELINE",
+    "decided_action": "MONITOR_ONLY",
+    "human_reasoning": "ConvLSTM and Google YAMNet report routine baseline conditions. No action required.",
+    "dispatch_brief": "Passive surveillance monitoring active.",
+    "action_status": "PASSIVE_MONITORING",
+    "latency_ms": 0.0,
+    "rule_id": "R17_SECURE_AMBIENT_BASELINE",
+    "inputs_used": {"convlstm_behavior": "NORMAL_WALKING", "audio_event": "Silence"},
+    "updated_at": 0.0,
+}
+
+
+def _execute_llm_action(decision: Dict[str, Any], score: float, rule_id: str, telemetry: Dict[str, Any]) -> str:
+    """Translates LLM decision into an explicit surveillance system response."""
+    action = str(decision.get("decided_action", "MONITOR_ONLY")).upper()
+    if "LOCKDOWN" in action or "LOCK_SECTOR" in action:
+        status = "SECTOR_LOCKDOWN_AND_ALARM"
+    elif "INTERCEPT" in action or "DISPATCH" in action:
+        status = "SECURITY_DISPATCH_ALERT"
+    elif "SIREN" in action:
+        status = "EMERGENCY_SIREN_PROTOCOL"
+    elif "INTERCOM" in action:
+        status = "INTERCOM_WARNING_ISSUED"
+    else:
+        status = "PASSIVE_MONITORING"
+
+    if status != "PASSIVE_MONITORING":
+        print(
+            f"[Module 5 LLM Action] {action} ({status}) | Score={score:.2f} | "
+            f"ConvLSTM={telemetry.get('convlstm_behavior')} | YAMNet={telemetry.get('audio_event')} | "
+            f"Reason: {decision.get('human_reasoning', '')}",
+            flush=True,
+        )
+    return status
+
+
+def _build_llm_telemetry(raw_dets: List[Dict[str, Any]], b_data: Dict[str, Any], a_data: Dict[str, Any], rule_res: Dict[str, Any]) -> Dict[str, Any]:
+    """Extracts ConvLSTM + Google YAMNet structured telemetry for the LLM."""
+    base = dict(rule_res.get("inputs_summary", {}))
+    base.update({
+        "convlstm_behavior": b_data.get("primary_behavior", "NORMAL_WALKING"),
+        "convlstm_confidence": round(float(b_data.get("behavior_confidence", 0.0)), 2),
+        "spatiotemporal_anomaly": round(float(b_data.get("spatiotemporal_anomaly", 0.0)), 2),
+        "convlstm_energy": round(float(b_data.get("convlstm_energy", 0.0)), 2),
+        "behavior_summary": b_data.get("behavior_summary", ""),
+        "audio_event": a_data.get("top_yamnet_class", "Silence"),
+        "audio_category": a_data.get("surveillance_category", "Normal Ambient"),
+        "audio_threat": round(float(a_data.get("threat_score", 0.05)), 2),
+        "audio_db": round(float(a_data.get("db_level", -65.0)), 1),
+        "dominant_hz": round(float(a_data.get("dominant_hz", 0.0)), 0),
+        "voice_detected": bool(a_data.get("voice_detected", False)),
+        "voice_status": a_data.get("voice_status", "Silent / Ambient"),
+        "yolo_persons": sum(1 for d in raw_dets if d.get("class_name") == "Person"),
+    })
+    return base
+
+
+def _llm_worker():
+    global LATEST_LLM_DECISION
+    last_run_time = 0.0
+    last_sig = None
+
+    while LLM_WORKER_RUNNING:
+        time.sleep(0.30)
+        if LLM_DISPATCHER is None:
+            continue
+        try:
+            with LLM_LOCK:
+                st = dict(LATEST_LLM_STATE)
+            telemetry = st.get("telemetry") or {}
+            if not telemetry:
+                continue
+
+            score = float(st.get("fused_score", 0.05))
+            rule_id = str(st.get("rule_id", "R17_SECURE_AMBIENT_BASELINE"))
+            threat_level = str(st.get("threat_level", "NORMAL"))
+            sig = (
+                threat_level,
+                telemetry.get("convlstm_behavior"),
+                telemetry.get("audio_category"),
+                telemetry.get("audio_event") if score >= 0.40 else "",
+            )
+
+            now = time.time()
+            is_elevated = (score >= 0.40) or (threat_level in ("WARNING", "CRITICAL"))
+            cooldown = 2.5 if is_elevated else 4.5
+            sig_changed = (sig != last_sig)
+
+            if last_run_time == 0.0 or (sig_changed and (now - last_run_time) >= 1.5) or (is_elevated and (now - last_run_time) >= cooldown):
+                last_run_time = now
+                last_sig = sig
+                dec, lat_ms = LLM_DISPATCHER.reason(telemetry, score, rule_id)
+                act_status = _execute_llm_action(dec, score, rule_id, telemetry)
+                with LLM_LOCK:
+                    LATEST_LLM_DECISION = {
+                        "incident_type": dec.get("incident_type", "MONITORING"),
+                        "decided_action": dec.get("decided_action", "MONITOR_ONLY"),
+                        "human_reasoning": dec.get("human_reasoning", ""),
+                        "dispatch_brief": dec.get("dispatch_brief", ""),
+                        "action_status": act_status,
+                        "latency_ms": lat_ms,
+                        "rule_id": rule_id,
+                        "inputs_used": {
+                            "convlstm_behavior": telemetry.get("convlstm_behavior", "NORMAL_WALKING"),
+                            "spatiotemporal_anomaly": telemetry.get("spatiotemporal_anomaly", 0.0),
+                            "audio_event": telemetry.get("audio_event", "Silence"),
+                            "audio_category": telemetry.get("audio_category", "Normal Ambient"),
+                            "audio_db": telemetry.get("audio_db", -65.0),
+                            "voice_detected": telemetry.get("voice_detected", False),
+                        },
+                        "updated_at": now,
+                    }
+        except Exception:
+            pass
+
 
 @app.on_event("startup")
 def on_startup():
-    global STREAM, TRACKER, AUDIO_MGR
+    global STREAM, TRACKER, AUDIO_MGR, LLM_DISPATCHER, LLM_WORKER_RUNNING, LLM_THREAD
     print("=" * 70, flush=True)
     print("  [+] SMARTGUARD MULTI-MODAL EDGE AI SURVEILLANCE RUNNING", flush=True)
     print("  [+] Vision Engine   : YOLOv8n + ByteTrack (MS COCO)", flush=True)
     print("  [+] Behavior Engine : 2D ConvLSTM Spatiotemporal Heatmaps", flush=True)
     print("  [+] Acoustic AI     : Google YAMNet (AudioSet 521 Classes)", flush=True)
+    print("  [+] Cognitive LLM   : Qwen2.5-0.5B-Instruct Action Reasoner", flush=True)
     print("  [+] Mission Control : http://127.0.0.1:8000", flush=True)
     print("=" * 70, flush=True)
 
+    LLM_DISPATCHER = LLMCognitiveDispatcher()
     STREAM = ZeroLagVideoStream(source=0, width=640, height=480)
     TRACKER = YOLOTrackerEngine(conf_threshold=0.45, imgsz=416)
     TRACKER.start_async_worker(STREAM)
     AUDIO_MGR = AudioStreamManager()
+    LLM_WORKER_RUNNING = True
+    LLM_THREAD = threading.Thread(target=_llm_worker, daemon=True)
+    LLM_THREAD.start()
 
 
 @app.on_event("shutdown")
 def on_shutdown():
+    global LLM_WORKER_RUNNING
+    LLM_WORKER_RUNNING = False
+    if LLM_THREAD and LLM_THREAD.is_alive():
+        LLM_THREAD.join(timeout=1.0)
     if TRACKER:
         TRACKER.stop_async_worker()
     if STREAM:
@@ -123,12 +263,22 @@ def mjpeg_generator():
             # 3. Audio AI (Google YAMNet)
             a_data = AUDIO_MGR.get_state()
 
-            # 4. Multi-Modal Fusion Engine
+            # 4. Multi-Modal Fusion Engine + Rule Classifier + LLM Telemetry Feed
             fusion_res = FUSION.fuse(
                 visual_data={"detections": raw_dets},
                 behavior_data=b_data,
                 audio_data=a_data,
             )
+            rule_res = RULE_ENGINE.evaluate({"detections": raw_dets}, b_data, a_data)
+            llm_score = max(float(fusion_res.get("fused_score", 0.05)), float(rule_res.get("fused_score", 0.05)))
+            llm_telem = _build_llm_telemetry(raw_dets, b_data, a_data, rule_res)
+            with LLM_LOCK:
+                LATEST_LLM_STATE["telemetry"] = llm_telem
+                LATEST_LLM_STATE["fused_score"] = llm_score
+                LATEST_LLM_STATE["rule_id"] = rule_res.get("rule_id", "R17_SECURE_AMBIENT_BASELINE")
+                LATEST_LLM_STATE["threat_level"] = rule_res.get("threat_level", fusion_res.get("threat_level", "NORMAL"))
+                cur_dec = dict(LATEST_LLM_DECISION)
+
             fusion_res["detections"] = raw_dets
             fusion_res["b_data"] = b_data
             LATEST_FUSION_RESULT = fusion_res
@@ -143,12 +293,16 @@ def mjpeg_generator():
                 yolo_ms=inf_ms,
             )
 
-            # 6. Automatic Snapshot Capture on Incident
+            # 6. Automatic Snapshot Capture on Incident (include LLM action & reasoning)
             if fusion_res.get("should_record", False):
                 snap_name = f"incident_{int(time.time())}.jpg"
                 snap_path = SNAPSHOTS_DIR / snap_name
                 cv2.imwrite(str(snap_path), vis)
-                FUSION.log_incident_to_db(fusion_res, snapshot_path=f"/snapshots/{snap_name}")
+                log_rec = dict(fusion_res)
+                if cur_dec.get("decided_action"):
+                    log_rec["behavior_desc"] = cur_dec["decided_action"]
+                    log_rec["summary"] = f"[{cur_dec['decided_action']}] {cur_dec.get('human_reasoning', fusion_res.get('summary', ''))}"
+                FUSION.log_incident_to_db(log_rec, snapshot_path=f"/snapshots/{snap_name}")
 
             ret, jpg = cv2.imencode(".jpg", vis, encode_param)
             if not ret:
@@ -188,6 +342,9 @@ def get_telemetry():
     if not b_data and BEHAVIOR:
         b_data = getattr(BEHAVIOR, "_last_result", {}) or {}
 
+    with LLM_LOCK:
+        llm_dec = dict(LATEST_LLM_DECISION)
+
     return {
         "source": STREAM.source_label,
         "audio_source": a_data.get("source", "Mic"),
@@ -211,6 +368,17 @@ def get_telemetry():
         "convlstm_trained": b_data.get("convlstm_trained", True),
         "convlstm_ready": b_data.get("convlstm_ready", True),
         "convlstm_input": b_data.get("convlstm_input", "camera"),
+        # LLM Cognitive Action Outputs (ConvLSTM + Google YAMNet -> Action)
+        "llm_ready": bool(LLM_DISPATCHER and LLM_DISPATCHER.is_ready),
+        "llm_model": LLMCognitiveDispatcher.MODEL_ID,
+        "llm_incident_type": llm_dec.get("incident_type", "PERIMETER_SECURE_BASELINE"),
+        "llm_decided_action": llm_dec.get("decided_action", "MONITOR_ONLY"),
+        "llm_human_reasoning": llm_dec.get("human_reasoning", ""),
+        "llm_dispatch_brief": llm_dec.get("dispatch_brief", ""),
+        "llm_action_status": llm_dec.get("action_status", "PASSIVE_MONITORING"),
+        "llm_latency_ms": llm_dec.get("latency_ms", 0.0),
+        "llm_rule_id": llm_dec.get("rule_id", "R17_SECURE_AMBIENT_BASELINE"),
+        "llm_inputs_used": llm_dec.get("inputs_used", {}),
         # Fusion scores
         "fused_threat": LATEST_FUSION_RESULT.get("threat_level", "NORMAL"),
         "fused_score": LATEST_FUSION_RESULT.get("fused_score", 0.05),
@@ -222,6 +390,53 @@ def get_telemetry():
         "detected_count": len(raw_dets),
         "detections": raw_dets,
     }
+
+
+@app.post("/api/force_reason")
+def force_reason():
+    """Runs immediate LLM reasoning & action selection on current ConvLSTM + YAMNet outputs."""
+    global LATEST_LLM_DECISION
+    if STREAM is None or TRACKER is None or AUDIO_MGR is None or LLM_DISPATCHER is None:
+        return {"ok": False, "error": "System initializing"}
+
+    pkt = STREAM.read()
+    frame = pkt.image if pkt is not None else None
+    state = TRACKER.get_latest_state()
+    raw_dets = state.detections if hasattr(state, "detections") else state[0]
+    b_data = LATEST_FUSION_RESULT.get("b_data") or getattr(BEHAVIOR, "_last_result", {}) or {}
+    if not b_data and frame is not None:
+        b_data = BEHAVIOR.update(camera_frame=frame, detections=raw_dets, frame_w=frame.shape[1], frame_h=frame.shape[0], det_version=getattr(state, "version", None))
+    a_data = AUDIO_MGR.get_state()
+
+    rule_res = RULE_ENGINE.evaluate({"detections": raw_dets}, b_data, a_data)
+    fusion_res = FUSION.fuse({"detections": raw_dets}, b_data, a_data)
+    score = max(float(fusion_res.get("fused_score", 0.05)), float(rule_res.get("fused_score", 0.05)))
+    rule_id = str(rule_res.get("rule_id", "R17_SECURE_AMBIENT_BASELINE"))
+    telemetry = _build_llm_telemetry(raw_dets, b_data, a_data, rule_res)
+
+    dec, lat_ms = LLM_DISPATCHER.reason(telemetry, score, rule_id)
+    act_status = _execute_llm_action(dec, score, rule_id, telemetry)
+    updated = {
+        "incident_type": dec.get("incident_type", "MONITORING"),
+        "decided_action": dec.get("decided_action", "MONITOR_ONLY"),
+        "human_reasoning": dec.get("human_reasoning", ""),
+        "dispatch_brief": dec.get("dispatch_brief", ""),
+        "action_status": act_status,
+        "latency_ms": lat_ms,
+        "rule_id": rule_id,
+        "inputs_used": {
+            "convlstm_behavior": telemetry.get("convlstm_behavior", "NORMAL_WALKING"),
+            "spatiotemporal_anomaly": telemetry.get("spatiotemporal_anomaly", 0.0),
+            "audio_event": telemetry.get("audio_event", "Silence"),
+            "audio_category": telemetry.get("audio_category", "Normal Ambient"),
+            "audio_db": telemetry.get("audio_db", -65.0),
+            "voice_detected": telemetry.get("voice_detected", False),
+        },
+        "updated_at": time.time(),
+    }
+    with LLM_LOCK:
+        LATEST_LLM_DECISION = updated
+    return {"ok": True, "decision": updated}
 
 
 @app.get("/api/incidents")
@@ -423,10 +638,33 @@ def index_page():
         </div>
       </div>
 
+      <!-- Cognitive LLM Decision & Action Engine -->
+      <div class="card">
+        <div class="card-title">
+          <span>🤖 Cognitive LLM Action Engine (ConvLSTM + YAMNet)</span>
+          <span id="llmReadyBadge" style="color:var(--accent);font-size:11px;text-transform:none;">Qwen2.5-0.5B</span>
+        </div>
+        <div style="font-size:11px;color:#94a3b8;background:#0d131f;padding:8px;border-radius:6px;border:1px solid var(--border);margin-bottom:10px;">
+          <b>Inputs:</b> ConvLSTM=<span id="llmInConv" style="color:#e2e8f0;">NORMAL_WALKING</span> | YAMNet=<span id="llmInAud" style="color:#e2e8f0;">Silence</span>
+        </div>
+        <div id="llmActionBox" style="background:#0f2922;border:1px solid var(--accent);color:var(--accent);padding:10px;border-radius:8px;text-align:center;font-weight:800;font-size:13px;letter-spacing:0.4px;margin-bottom:10px;">
+          MONITOR_ONLY
+        </div>
+        <div style="font-size:12px;color:#cbd5e1;background:#0d131f;padding:10px;border-radius:6px;border:1px solid var(--border);margin-bottom:10px;">
+          <div style="display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;margin-bottom:4px;">
+            <span>Incident: <b id="llmIncidentVal" style="color:#38bdf8;">PERIMETER_SECURE_BASELINE</b></span>
+            <span id="llmLatVal">0 ms</span>
+          </div>
+          <div id="llmReasonVal" style="font-size:12px;line-height:1.4;color:#e2e8f0;">Waiting for LLM cycle...</div>
+          <div style="font-size:11px;color:#94a3b8;margin-top:6px;"><b>Dispatch Brief:</b> <span id="llmBriefVal">Passive surveillance active.</span></div>
+        </div>
+        <button class="btn btn-primary" style="width:100%;" onclick="forceReason()">⚡ Evaluate ConvLSTM + YAMNet with LLM Now</button>
+      </div>
+
       <!-- Real-time Incident Gallery -->
       <div class="card" style="margin-bottom:0;">
         <div class="card-title">Live Security Incident Log (SQLite + Evidence)</div>
-        <div id="incidentList" style="max-height:360px;overflow-y:auto;">
+        <div id="incidentList" style="max-height:240px;overflow-y:auto;">
           <div style="color:#64748b;font-size:12px;padding:12px;text-align:center;">No incidents recorded yet. System secure.</div>
         </div>
       </div>
@@ -446,6 +684,10 @@ async function uploadVid(input) {{
   fd.append('file', input.files[0]);
   await fetch('/api/upload_video', {{method:'POST', body:fd}});
   setTimeout(() => location.reload(), 600);
+}}
+async function forceReason() {{
+  document.getElementById('llmReasonVal').innerText = 'Running Qwen2.5-0.5B cognitive reasoning on live ConvLSTM + YAMNet outputs...';
+  await fetch('/api/force_reason', {{method:'POST'}});
 }}
 
 setInterval(async () => {{
@@ -501,6 +743,33 @@ setInterval(async () => {{
     document.getElementById('mBeh').innerText = d.behavior_score.toFixed(2);
     document.getElementById('mSyn').innerText = '+' + d.synergy_boost.toFixed(2);
     document.getElementById('mDesc').innerText = d.behavior_desc;
+
+    // Cognitive LLM Decision & Action updates
+    const llmIn = d.llm_inputs_used || {{}};
+    document.getElementById('llmReadyBadge').innerText = d.llm_ready ? 'Qwen2.5-0.5B READY' : 'Fallback Mode';
+    document.getElementById('llmInConv').innerText = (llmIn.convlstm_behavior || d.convlstm_behavior || 'NORMAL_WALKING') + ' (' + ((llmIn.spatiotemporal_anomaly ?? d.convlstm_anomaly) || 0).toFixed(2) + ')';
+    document.getElementById('llmInAud').innerText = (llmIn.audio_event || d.top_sound || 'Silence') + ' (' + ((llmIn.audio_db ?? d.audio_db) || -65) + ' dB)';
+    document.getElementById('llmIncidentVal').innerText = d.llm_incident_type || 'PERIMETER_SECURE_BASELINE';
+    document.getElementById('llmLatVal').innerText = Math.round(d.llm_latency_ms || 0) + ' ms';
+    document.getElementById('llmReasonVal').innerText = d.llm_human_reasoning || 'Monitoring sector.';
+    document.getElementById('llmBriefVal').innerText = d.llm_dispatch_brief || 'Passive surveillance.';
+
+    const act = d.llm_decided_action || 'MONITOR_ONLY';
+    const actBox = document.getElementById('llmActionBox');
+    actBox.innerText = act;
+    if (act.includes('LOCK') || act.includes('DISPATCH') || act.includes('INTERCEPT') || act.includes('SIREN')) {{
+      actBox.style.background = '#3b1111';
+      actBox.style.borderColor = '#ef4444';
+      actBox.style.color = '#ef4444';
+    }} else if (act.includes('INTERCOM') || act.includes('WARNING') || act.includes('MONITOR_TRACK')) {{
+      actBox.style.background = '#3d2406';
+      actBox.style.borderColor = '#f59e0b';
+      actBox.style.color = '#f59e0b';
+    }} else {{
+      actBox.style.background = '#0f2922';
+      actBox.style.borderColor = 'var(--accent)';
+      actBox.style.color = 'var(--accent)';
+    }}
 
     const tb = document.getElementById('threatBadge');
     const fScore = document.getElementById('fusedScore');
