@@ -255,6 +255,90 @@ class YAMNetAudioClassifier:
 
 
 # ---------------------------------------------------------------------------
+# 2b. Microphone helpers (device discovery, native-rate capture, resampling)
+#     Windows array mics (e.g. "Microphone Array (Intel Smart Sound)") often
+#     return pure zeros (or +/-1 LSB 16-bit MME dither ~3e-5) when muted or
+#     opened at 16 kHz / mono on the default host API. These helpers find a
+#     device + sample rate that actually delivers audio.
+# ---------------------------------------------------------------------------
+MIC_SILENCE_PEAK = 5e-5          # peak below this (~ -86 dB) == digital zero / 1-LSB MME mute dither
+MIC_DEAD_SECONDS = 6.0           # this long of digital zero on an open stream -> try another device
+MIC_PROBE_BLOCK_SEC = 0.2
+MIC_PROBE_BLOCKS = 5             # first blocks are often zero while the driver spins up
+MIC_MAX_CANDIDATES = 12
+
+# Compatibility order: MME / DirectSound accept any rate; WDM-KS is the most fragile.
+_HOSTAPI_ORDER = ("mme", "directsound", "wasapi", "core audio", "alsa", "pulse", "jack", "wdm-ks")
+
+
+def _resample_to(x: np.ndarray, src_sr: int, dst_sr: int = 16000) -> np.ndarray:
+    """Dependency-free mono resampler (box low-pass + linear interpolation)."""
+    x = np.asarray(x, dtype=np.float32)
+    if src_sr == dst_sr or x.size == 0:
+        return x
+    ratio = src_sr / float(dst_sr)
+    if ratio > 1.0:
+        k = int(round(ratio))
+        if k > 1 and abs(ratio - k) < 1e-6:          # e.g. 48000 -> 16000
+            n = (x.size // k) * k
+            return x[:n].reshape(-1, k).mean(axis=1).astype(np.float32)
+        k = max(1, k)
+        if k > 1:                                      # e.g. 44100 -> 16000
+            x = np.convolve(x, np.ones(k, dtype=np.float32) / k, mode="same")
+    n_out = int(x.size / ratio)
+    if n_out <= 0:
+        return np.zeros(0, dtype=np.float32)
+    return np.interp(np.arange(n_out) * ratio, np.arange(x.size), x).astype(np.float32)
+
+
+def _to_mono(block: np.ndarray) -> np.ndarray:
+    """(frames, channels) -> mono, using the loudest channel (array mics can have a dead channel)."""
+    if block.ndim == 1:
+        return block.astype(np.float32)
+    if block.shape[1] == 1:
+        return block[:, 0].astype(np.float32)
+    rms = np.sqrt(np.mean(block.astype(np.float32) ** 2, axis=0))
+    return block[:, int(np.argmax(rms))].astype(np.float32)
+
+
+def _ranked_input_devices() -> List[Tuple[int, str, int, float]]:
+    """Return [(device_index, name, max_input_channels, default_samplerate)], best candidates first."""
+    if not HAS_SOUNDDEVICE:
+        return []
+    try:
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception as exc:
+        print(f"[Module 3] Could not list audio devices: {exc}", flush=True)
+        return []
+
+    try:
+        default_in = sd.default.device[0]
+        default_in = int(default_in) if default_in is not None and int(default_in) >= 0 else -1
+    except Exception:
+        default_in = -1
+
+    def api_rank(dev) -> int:
+        api = str(hostapis[dev["hostapi"]]["name"]).lower()
+        for i, key in enumerate(_HOSTAPI_ORDER):
+            if key in api:
+                return i
+        return len(_HOSTAPI_ORDER)
+
+    cands = []
+    for idx, dev in enumerate(devices):
+        if int(dev.get("max_input_channels", 0)) <= 0:
+            continue
+        name = str(dev["name"])
+        if "stereo mix" in name.lower():       # loopback of speakers, not a microphone
+            continue
+        cands.append((idx, name, int(dev["max_input_channels"]), float(dev["default_samplerate"])))
+
+    cands.sort(key=lambda c: (0 if c[0] == default_in else 1, api_rank(devices[c[0]]), c[0]))
+    return cands[:MIC_MAX_CANDIDATES]
+
+
+# ---------------------------------------------------------------------------
 # 3. Asynchronous Audio Stream Manager (Microphone & Audio Files)
 # ---------------------------------------------------------------------------
 class AudioStreamManager:
@@ -304,69 +388,129 @@ class AudioStreamManager:
         print("[Module 3] Connected to physical laptop microphone with Google YAMNet!", flush=True)
         return True
 
+    def _open_working_mic(self, skip: set):
+        """Try devices / sample rates until one delivers non-zero audio. Returns an OPEN stream or None."""
+        for idx, name, max_ch, native_sr in _ranked_input_devices():
+            if idx in skip:
+                continue
+            ch = 2 if max_ch >= 2 else 1
+            rates = []
+            for r in (int(native_sr), self.sr, 48000, 44100):
+                if r not in rates:
+                    rates.append(r)
+            for sr in rates:
+                stream = None
+                try:
+                    stream = sd.InputStream(device=idx, samplerate=sr, channels=ch, dtype="float32",
+                                            blocksize=int(sr * MIC_PROBE_BLOCK_SEC))
+                    stream.start()
+                    peak = 0.0
+                    for i in range(MIC_PROBE_BLOCKS):
+                        blk, _ = stream.read(int(sr * MIC_PROBE_BLOCK_SEC))
+                        if i >= 2:
+                            peak = max(peak, float(np.max(np.abs(blk))))
+                    if peak > MIC_SILENCE_PEAK:
+                        stream.stop()
+                        stream.close()
+                        # re-open with the 0.25 s block size used by the processing loop
+                        stream = sd.InputStream(device=idx, samplerate=sr, channels=ch, dtype="float32",
+                                                blocksize=int(sr * 0.25))
+                        stream.start()
+                        print(f"[Module 3] Microphone OK -> [{idx}] {name} @ {sr} Hz, {ch} ch", flush=True)
+                        return stream, idx, name, sr, ch
+                    print(f"[Module 3] [{idx}] {name} @ {sr} Hz delivers only zeros, trying next...", flush=True)
+                except Exception as exc:
+                    print(f"[Module 3] [{idx}] {name} @ {sr} Hz unavailable: {exc}", flush=True)
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        return None
+
     def _mic_worker(self):
+        skip: set = set()
+        block_sec = 0.25
+        dead_blocks_limit = int(MIC_DEAD_SECONDS / block_sec)
+
         while self.running:
             try:
-                try:
-                    dev_info = sd.query_devices(kind="input")
-                    dev_name = str(dev_info.get("name", "Default Mic"))
-                    native_sr = int(dev_info.get("default_samplerate", self.sr))
-                except Exception:
-                    dev_name = "Default Mic"
-                    native_sr = self.sr
-
-                # Prefer 16 kHz directly, otherwise capture at native sample rate and resample
-                capture_sr = self.sr
-                try:
-                    sd.check_input_settings(samplerate=self.sr, channels=1, dtype="float32")
-                except Exception:
-                    capture_sr = native_sr
-
-                block_len = max(256, int(capture_sr * 0.25))
-                self.current_source = f"LIVE MIC ({dev_name[:28]})"
-                print(f"[Module 3] Mic stream opening: '{dev_name}' @ {capture_sr} Hz", flush=True)
-
-                zero_streak = 0
-                warned_mute = False
-                with sd.InputStream(samplerate=capture_sr, channels=1, dtype="float32", blocksize=block_len) as stream:
-                    window = np.zeros(self.chunk_size, dtype=np.float32)
-                    while self.running:
-                        try:
-                            chunk, _overflowed = stream.read(block_len)
-                        except Exception as read_exc:
-                            print(f"[Module 3] Mic read interrupted (reconnecting): {read_exc}", flush=True)
-                            break  # Break inner loop to re-open InputStream cleanly
-
-                        data = chunk.flatten().astype(np.float32)
-                        if capture_sr != self.sr and len(data) > 1:
-                            target_len = max(1, int(round(len(data) * self.sr / float(capture_sr))))
-                            x_old = np.linspace(0.0, 1.0, len(data), endpoint=False)
-                            x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
-                            data = np.interp(x_new, x_old, data).astype(np.float32)
-
-                        window = np.roll(window, -len(data))
-                        window[-len(data):] = data
-
-                        peak_amp = float(np.max(np.abs(data))) if len(data) else 0.0
-                        if peak_amp <= 4e-5:
-                            zero_streak += 1
-                        else:
-                            zero_streak = 0
-                            warned_mute = False
-
-                        res = self.classifier.predict(window, sr=self.sr)
-                        if zero_streak >= 4:
-                            res["mic_muted"] = True
-                            res["voice_status"] = "Mic Muted / Zero Signal (Check Windows Mic Mute)"
-                            if not warned_mute:
-                                print("[Module 3] WARNING: Microphone is delivering pure zero signal (Windows/Hardware Mute ON).", flush=True)
-                                warned_mute = True
-
-                        with self.lock:
-                            self.latest_result = res
+                opened = self._open_working_mic(skip)
             except Exception as exc:
-                print(f"[Module 3] Mic streaming warning (auto-reconnecting): {exc}", flush=True)
-                time.sleep(1.0)
+                print(f"[Module 3] Mic open error: {exc}", flush=True)
+                opened = None
+
+            if opened is None:
+                print("[Module 3] No microphone is delivering audio. Check: Windows Settings > Privacy & "
+                      "security > Microphone (allow desktop apps), the laptop mic-mute key, and that no app "
+                      "has exclusive control of the mic. Retrying in 5 s...", flush=True)
+                with self.lock:
+                    self.latest_result = {
+                        **self.latest_result,
+                        "db_level": -80.0,
+                        "top_yamnet_class": "Silence",
+                        "surveillance_category": "Normal Ambient / Environment",
+                        "threat_score": 0.05,
+                        "voice_detected": False,
+                        "mic_muted": True,
+                        "voice_status": "Mic Muted / Zero Signal (Check Windows Mic Mute)",
+                    }
+                skip.clear()
+                for _ in range(50):
+                    if not self.running:
+                        return
+                    time.sleep(0.1)
+                continue
+
+            stream, dev_idx, dev_name, dev_sr, _ch = opened
+            self.current_source = f"LIVE MIC ({dev_name[:28]})"
+            block_len = int(dev_sr * block_sec)
+            window = np.zeros(self.chunk_size, dtype=np.float32)
+            dead_blocks = 0
+            gain = 1.0
+
+            try:
+                while self.running:
+                    chunk, _ = stream.read(block_len)
+                    mono = _to_mono(chunk)
+
+                    # Detect a stream that went silent (muted / device switched) and move on
+                    if float(np.max(np.abs(mono))) <= MIC_SILENCE_PEAK:
+                        dead_blocks += 1
+                        if dead_blocks >= dead_blocks_limit:
+                            print(f"[Module 3] [{dev_idx}] {dev_name} went silent, switching device...", flush=True)
+                            skip.add(dev_idx)
+                            break
+                    else:
+                        dead_blocks = 0
+
+                    data = _resample_to(mono, dev_sr, self.sr)
+
+                    # Gentle gain for quiet laptop mics: boost speech-level input toward ~-30 dB RMS,
+                    # never attenuate, never boost room noise (< -60 dB) or loud events.
+                    rms = float(np.sqrt(np.mean(data ** 2))) if data.size else 0.0
+                    target = min(8.0, max(1.0, 0.03 / rms)) if rms >= 1e-3 else 1.0
+                    gain = 0.7 * gain + 0.3 * target
+                    data = np.clip(data * gain, -1.0, 1.0)
+
+                    window = np.roll(window, -len(data))
+                    window[-len(data):] = data
+
+                    res = self.classifier.predict(window, sr=self.sr)
+                    if dead_blocks >= 4:
+                        res["mic_muted"] = True
+                        res["voice_status"] = "Mic Muted / Zero Signal (Check Windows Mic Mute)"
+                    with self.lock:
+                        self.latest_result = res
+            except Exception as exc:
+                print(f"[Module 3] Mic streaming error on [{dev_idx}] {dev_name}: {exc}", flush=True)
+                skip.add(dev_idx)
+            finally:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
 
     def load_audio_file(self, wav_path: Path) -> bool:
         self.stop()
