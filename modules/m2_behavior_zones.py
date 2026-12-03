@@ -138,6 +138,19 @@ class YOLOConvLSTMBehaviorAnalyzer:
         self.trajectories: Dict[int, deque] = {}
         self.zone_entry_times: Dict[Tuple[int, str], float] = {}
 
+        # Static-scene noise rejection & walking/idle hysteresis (prevents seated close-up flicker)
+        self.motion_window_sec = 0.5
+        self.jitter_frac = 0.04
+        self.jitter_min_px = 5.0
+        self.walk_speed_thresh = 25.0
+        self.walk_speed_bh_s = 0.25        # walking needs >= 0.25 body-heights/s (floor: walk_speed_thresh)
+        self.move_tau_sec = 0.6            # smoothing time-constant of "is moving" evidence
+        self.move_enter = 0.65             # smoothed evidence needed to switch IDLE -> WALKING
+        self.move_exit = 0.25              # smoothed evidence below which WALKING -> IDLE
+        self.move_ema: Dict[int, float] = {}
+        self.move_state: Dict[int, bool] = {}
+        self.move_last_t: Dict[int, float] = {}
+
         # Fall event latch to preserve alert state over consecutive frames
         self.fall_latches: Dict[int, float] = {}
 
@@ -201,9 +214,24 @@ class YOLOConvLSTMBehaviorAnalyzer:
         if len(hist) >= 2:
             t_prev, px, py, _, _, _, _ = hist[-1]
             dt = max(0.01, now - t_prev)
-            dist = math.hypot(cx - px, cy - py)
-            current_speed = dist / dt
             vy = (cy - py) / dt
+
+            # Measure speed over a ~0.5 s window with a bbox-height jitter dead-band
+            ref = None
+            for pt in reversed(hist):
+                if now - pt[0] >= self.motion_window_sec * 0.8:
+                    ref = pt
+                    break
+            if ref is None and (now - hist[0][0]) >= 0.15:
+                ref = hist[0]
+            if ref is not None:
+                span = max(0.05, now - ref[0])
+                disp = math.hypot(cx - ref[1], cy - ref[2])
+                deadband = max(self.jitter_min_px, self.jitter_frac * max(h, 1.0))
+                current_speed = (disp / span) if disp > deadband else 0.0
+            else:
+                dist = math.hypot(cx - px, cy - py)
+                current_speed = dist / dt
 
             # Compute acceleration
             if len(hist) >= 3:
@@ -280,6 +308,30 @@ class YOLOConvLSTMBehaviorAnalyzer:
         is_running = (current_speed >= self.run_speed_thresh) and (cls_name == "Person")
 
         # -------------------------------------------------------------
+        # D2. Walking vs idle with hysteresis (body-relative threshold + smoothed switch)
+        # -------------------------------------------------------------
+        walk_thr = max(self.walk_speed_thresh, self.walk_speed_bh_s * float(h))
+        raw_moving = 1.0 if current_speed >= walk_thr else 0.0
+        t_last = self.move_last_t.get(tid)
+        dt_m = 0.033 if t_last is None else min(1.0, max(0.001, now - t_last))
+        self.move_last_t[tid] = now
+        alpha = 1.0 - math.exp(-dt_m / self.move_tau_sec)
+        ema = self.move_ema.get(tid, 0.0)
+        ema += alpha * (raw_moving - ema)
+        self.move_ema[tid] = ema
+        was_moving = self.move_state.get(tid, False)
+        if was_moving:
+            is_moving = ema > self.move_exit
+        else:
+            is_moving = ema >= self.move_enter
+        if is_running:  # fast motion is never delayed
+            is_moving = True
+            self.move_ema[tid] = max(ema, self.move_enter)
+        self.move_state[tid] = is_moving
+        if is_erratic and not is_moving:
+            is_erratic = False
+
+        # -------------------------------------------------------------
         # E. Final Behavior Tag Decision for Entity
         # -------------------------------------------------------------
         if is_fall:
@@ -300,7 +352,7 @@ class YOLOConvLSTMBehaviorAnalyzer:
         elif is_erratic:
             behavior_state = "ERRATIC_PACING"
             anomaly_score = 0.55
-        elif current_speed > 25.0:
+        elif is_moving:
             behavior_state = "NORMAL_WALKING"
             anomaly_score = 0.10
         else:
@@ -317,6 +369,7 @@ class YOLOConvLSTMBehaviorAnalyzer:
             "is_running": is_running,
             "is_loitering": is_loitering,
             "is_erratic": is_erratic,
+            "is_moving": is_moving,
             "anomaly_score": round(anomaly_score, 2),
         }
 
@@ -560,6 +613,7 @@ class YOLOConvLSTMBehaviorAnalyzer:
 
             item = dict(det)
             item["speed_px_s"] = current_speed
+            item["is_moving"] = b_eval["is_moving"]
             item["zones_occupied"] = zones_occupied
             item["dwell_times"] = dwell_times
             item["behavior_state"] = b_eval["behavior_state"]
@@ -576,6 +630,9 @@ class YOLOConvLSTMBehaviorAnalyzer:
                         if key[0] == tid:
                             del self.zone_entry_times[key]
                     self.fall_latches.pop(tid, None)
+                    self.move_ema.pop(tid, None)
+                    self.move_state.pop(tid, None)
+                    self.move_last_t.pop(tid, None)
 
         # 3b. Evaluate Multi-Person Spatiotemporal Interactions (Theft, Snatch, Fight)
         person_dets = [d for d in enriched_detections if d.get("class_name") == "Person"]
@@ -652,7 +709,8 @@ class YOLOConvLSTMBehaviorAnalyzer:
             behavior_summary = f"ConvLSTM: motion inconsistent with learned normal dynamics (anomaly {spatiotemporal_anomaly:.2f})"
             behavior_confidence = round(min(0.95, 0.5 + 0.5 * spatiotemporal_anomaly), 2)
         elif any(d.get("class_name") == "Person" for d in detections):
-            if max_speed > 20.0:
+            walking_confirmed = any(bool(d.get("is_moving", False)) for d in person_dets)
+            if walking_confirmed:
                 primary_behavior = "NORMAL_WALKING"
                 behavior_summary = f"Routine pedestrian movement ({int(max_speed)} px/s) with upright posture"
                 behavior_confidence = 0.90
