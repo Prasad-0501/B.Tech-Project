@@ -52,6 +52,7 @@ FUSION: MultiModalFusionEngine = MultiModalFusionEngine()
 RULE_ENGINE: RuleBasedFusionEngine = RuleBasedFusionEngine()
 LLM_DISPATCHER: Optional[LLMCognitiveDispatcher] = None
 LLM_LOCK = threading.Lock()
+LLM_WAKE_EVENT = threading.Event()
 LLM_WORKER_RUNNING = False
 LLM_THREAD: Optional[threading.Thread] = None
 
@@ -132,13 +133,39 @@ def _build_llm_telemetry(raw_dets: List[Dict[str, Any]], b_data: Dict[str, Any],
     return base
 
 
+def _sync_fusion_and_llm_state(raw_dets: List[Dict[str, Any]], b_data: Dict[str, Any], a_data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Computes fusion/rule outputs and updates LATEST_FUSION_RESULT & LATEST_LLM_STATE."""
+    global LATEST_FUSION_RESULT
+    fusion_res = FUSION.fuse(
+        visual_data={"detections": raw_dets},
+        behavior_data=b_data,
+        audio_data=a_data,
+    )
+    rule_res = RULE_ENGINE.evaluate({"detections": raw_dets}, b_data, a_data)
+    llm_score = max(float(fusion_res.get("fused_score", 0.05)), float(rule_res.get("fused_score", 0.05)))
+    llm_telem = _build_llm_telemetry(raw_dets, b_data, a_data, rule_res)
+    with LLM_LOCK:
+        LATEST_LLM_STATE["telemetry"] = llm_telem
+        LATEST_LLM_STATE["fused_score"] = llm_score
+        LATEST_LLM_STATE["rule_id"] = rule_res.get("rule_id", "R17_SECURE_AMBIENT_BASELINE")
+        LATEST_LLM_STATE["threat_level"] = rule_res.get("threat_level", fusion_res.get("threat_level", "NORMAL"))
+        cur_dec = dict(LATEST_LLM_DECISION)
+
+    fusion_res["detections"] = raw_dets
+    fusion_res["b_data"] = b_data
+    LATEST_FUSION_RESULT = fusion_res
+    return fusion_res, cur_dec
+
+
 def _llm_worker():
     global LATEST_LLM_DECISION
     last_run_time = 0.0
     last_sig = None
 
     while LLM_WORKER_RUNNING:
-        time.sleep(0.30)
+        woken = LLM_WAKE_EVENT.wait(timeout=0.30)
+        if woken:
+            LLM_WAKE_EVENT.clear()
         if LLM_DISPATCHER is None:
             continue
         try:
@@ -163,7 +190,7 @@ def _llm_worker():
             cooldown = 2.5 if is_elevated else 4.5
             sig_changed = (sig != last_sig)
 
-            if last_run_time == 0.0 or (sig_changed and (now - last_run_time) >= 1.5) or (is_elevated and (now - last_run_time) >= cooldown):
+            if last_run_time == 0.0 or woken or (sig_changed and (now - last_run_time) >= 0.5) or (is_elevated and (now - last_run_time) >= cooldown):
                 last_run_time = now
                 last_sig = sig
                 dec, lat_ms = LLM_DISPATCHER.reason(telemetry, score, rule_id)
@@ -264,24 +291,7 @@ def mjpeg_generator():
             a_data = AUDIO_MGR.get_state()
 
             # 4. Multi-Modal Fusion Engine + Rule Classifier + LLM Telemetry Feed
-            fusion_res = FUSION.fuse(
-                visual_data={"detections": raw_dets},
-                behavior_data=b_data,
-                audio_data=a_data,
-            )
-            rule_res = RULE_ENGINE.evaluate({"detections": raw_dets}, b_data, a_data)
-            llm_score = max(float(fusion_res.get("fused_score", 0.05)), float(rule_res.get("fused_score", 0.05)))
-            llm_telem = _build_llm_telemetry(raw_dets, b_data, a_data, rule_res)
-            with LLM_LOCK:
-                LATEST_LLM_STATE["telemetry"] = llm_telem
-                LATEST_LLM_STATE["fused_score"] = llm_score
-                LATEST_LLM_STATE["rule_id"] = rule_res.get("rule_id", "R17_SECURE_AMBIENT_BASELINE")
-                LATEST_LLM_STATE["threat_level"] = rule_res.get("threat_level", fusion_res.get("threat_level", "NORMAL"))
-                cur_dec = dict(LATEST_LLM_DECISION)
-
-            fusion_res["detections"] = raw_dets
-            fusion_res["b_data"] = b_data
-            LATEST_FUSION_RESULT = fusion_res
+            fusion_res, cur_dec = _sync_fusion_and_llm_state(raw_dets, b_data, a_data)
 
             # 5. Draw Visual HUD
             vis = draw_module2_hud(
@@ -448,12 +458,14 @@ def get_incidents():
 def switch_video(src: str = Query(...)):
     if STREAM is None or TRACKER is None:
         return {"ok": False}
-    TRACKER.reset_tracking()
     if src == "camera":
         ok = STREAM.open_source(0)
     else:
         target = BASE_DIR / "samples" / src
         ok = STREAM.open_source(str(target))
+    TRACKER.reset_tracking()
+    BEHAVIOR.reset_state()
+    LLM_WAKE_EVENT.set()
     return {"ok": ok, "source": STREAM.source_label}
 
 
@@ -466,6 +478,22 @@ def switch_audio(src: str = Query(...)):
     else:
         target = AUDIO_SAMPLES_DIR / src
         ok = AUDIO_MGR.load_audio_file(target)
+
+    if ok and TRACKER is not None:
+        # Wait briefly for AudioStreamManager's first YAMNet classification on the new source
+        deadline = time.time() + 0.35
+        a_data = AUDIO_MGR.get_state()
+        while time.time() < deadline:
+            a_data = AUDIO_MGR.get_state()
+            if src == "mic" or str(a_data.get("source", "")).endswith(src):
+                if src == "mic" or a_data.get("top_yamnet_class") != "Silence" or "ambient" in src.lower():
+                    break
+            time.sleep(0.03)
+        state = TRACKER.get_latest_state()
+        raw_dets = state.detections if hasattr(state, "detections") else state[0]
+        b_data = LATEST_FUSION_RESULT.get("b_data") or getattr(BEHAVIOR, "_last_result", {}) or {}
+        _sync_fusion_and_llm_state(raw_dets, b_data, a_data)
+        LLM_WAKE_EVENT.set()
     return {"ok": ok, "source": AUDIO_MGR.current_source}
 
 
@@ -478,8 +506,10 @@ async def upload_video(file: UploadFile = File(...)):
     with open(dest, "wb") as f:
         f.write(content)
     if STREAM and TRACKER:
-        TRACKER.reset_tracking()
         STREAM.open_source(str(dest))
+        TRACKER.reset_tracking()
+        BEHAVIOR.reset_state()
+        LLM_WAKE_EVENT.set()
     return {"ok": True, "filename": dest.name}
 
 

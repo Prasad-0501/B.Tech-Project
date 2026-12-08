@@ -920,7 +920,17 @@ class ZeroLagVideoStream:
                 fails = 0
 
                 if frame.shape[1] != self.width or frame.shape[0] != self.height:
-                    frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+                    fh, fw = frame.shape[:2]
+                    if abs((fw / float(max(1, fh))) - (self.width / float(max(1, self.height)))) <= 0.02:
+                        frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+                    else:
+                        sc = min(self.width / float(max(1, fw)), self.height / float(max(1, fh)))
+                        nw, nh = max(1, int(round(fw * sc))), max(1, int(round(fh * sc)))
+                        resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+                        canvas = np.zeros((self.height, self.width, 3), dtype=frame.dtype)
+                        x0, y0 = (self.width - nw) // 2, (self.height - nh) // 2
+                        canvas[y0:y0 + nh, x0:x0 + nw] = resized
+                        frame = canvas
 
                 now = time.perf_counter()
                 inst = 1.0 / max(1e-4, now - t_prev)

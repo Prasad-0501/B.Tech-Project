@@ -158,6 +158,9 @@ class YOLOConvLSTMBehaviorAnalyzer:
         # pair_key: (min_tid, max_tid) -> dict
         self.pair_interactions: Dict[Tuple[int, int], Dict[str, Any]] = {}
         self.recent_contact_hotspots: deque = deque(maxlen=30)
+        self.flee_confirm_ticks: Dict[int, int] = {}
+        self.min_reliable_track_frames = 5
+        self.min_reliable_track_sec = 0.25
         self.theft_latch_until: float = 0.0
         self.theft_event_details: str = ""
         self.fight_latch_until: float = 0.0
@@ -171,6 +174,31 @@ class YOLOConvLSTMBehaviorAnalyzer:
 
         # Restricted Security Zones (removed so camera view is clean and unobscured)
         self.zones: Dict[str, Dict[str, Any]] = {}
+
+    def reset_state(self) -> None:
+        """Clears per-track trajectories, interaction history, and latches when switching video sources."""
+        self.trajectories.clear()
+        self.zone_entry_times.clear()
+        self.move_ema.clear()
+        self.move_state.clear()
+        self.move_last_t.clear()
+        self.fall_latches.clear()
+        self.pair_interactions.clear()
+        self.recent_contact_hotspots.clear()
+        self.flee_confirm_ticks.clear()
+        self.theft_latch_until = 0.0
+        self.theft_event_details = ""
+        self.fight_latch_until = 0.0
+        self.fight_event_details = ""
+        self.active_theft_pair = None
+        self.active_fight_pair = None
+        self._last_det_version = None
+        self._last_result = None
+        self._last_result_wall = 0.0
+        self.sequence_buffer.clear()
+        self.prev_camera_frame = None
+        self.camera_frame_lag_buffer.clear()
+        self.anomaly.reset()
 
     def extract_direct_camera_tensor(self, camera_frame: np.ndarray) -> np.ndarray:
         """3 x 64 x 64 tensor from the raw camera frame (gray, |I_t-I_t-1|, |I_t-I_t-3|) for the optional supervised net."""
@@ -210,11 +238,17 @@ class YOLOConvLSTMBehaviorAnalyzer:
         current_speed = 0.0
         accel = 0.0
         vy = 0.0  # Vertical downward velocity
+        vx, vy_vec = 0.0, 0.0
+        box_glitch = False
 
         if len(hist) >= 2:
-            t_prev, px, py, _, _, _, _ = hist[-1]
+            t_prev, px, py, prev_w, prev_h, _, _ = hist[-1]
             dt = max(0.01, now - t_prev)
             vy = (cy - py) / dt
+            box_glitch = (
+                max(h / max(prev_h, 1.0), prev_h / max(h, 1.0)) > 1.55
+                or max(w / max(prev_w, 1.0), prev_w / max(w, 1.0)) > 1.55
+            )
 
             # Measure speed over a ~0.5 s window with a bbox-height jitter dead-band
             ref = None
@@ -224,14 +258,25 @@ class YOLOConvLSTMBehaviorAnalyzer:
                     break
             if ref is None and (now - hist[0][0]) >= 0.15:
                 ref = hist[0]
+
+            deadband = max(self.jitter_min_px, self.jitter_frac * max(h, 1.0))
             if ref is not None:
                 span = max(0.05, now - ref[0])
-                disp = math.hypot(cx - ref[1], cy - ref[2])
-                deadband = max(self.jitter_min_px, self.jitter_frac * max(h, 1.0))
-                current_speed = (disp / span) if disp > deadband else 0.0
+                dx, dy = cx - ref[1], cy - ref[2]
+                disp = math.hypot(dx, dy)
+                if disp > deadband and not box_glitch:
+                    current_speed = disp / span
+                    vx, vy_vec = dx / span, dy / span
+                else:
+                    current_speed = 0.0
             else:
-                dist = math.hypot(cx - px, cy - py)
-                current_speed = dist / dt
+                dx, dy = cx - px, cy - py
+                dist = math.hypot(dx, dy)
+                if dist > deadband and not box_glitch:
+                    current_speed = dist / dt
+                    vx, vy_vec = dx / dt, dy / dt
+                else:
+                    current_speed = 0.0
 
             # Compute acceleration
             if len(hist) >= 3:
@@ -240,6 +285,28 @@ class YOLOConvLSTMBehaviorAnalyzer:
 
         # Append current state
         hist.append((now, cx, cy, w, h, aspect_ratio, current_speed))
+        track_age = (now - hist[0][0]) if len(hist) >= 1 else 0.0
+        speed_reliable = (
+            (tid >= 0)
+            and (len(hist) >= self.min_reliable_track_frames)
+            and (track_age >= self.min_reliable_track_sec)
+            and (not box_glitch)
+        )
+        speed_bh_s = current_speed / max(float(h), 40.0)
+        # Path-length agitation captures close-quarters grappling/oscillation where net displacement cancels out
+        agitation_speed = current_speed
+        if not box_glitch and len(hist) >= 3:
+            step_deadband = max(3.0, 0.015 * max(float(h), 1.0))
+            pts = [pt for pt in hist if (now - pt[0]) <= self.motion_window_sec]
+            if len(pts) >= 2:
+                span_ag = max(0.05, pts[-1][0] - pts[0][0])
+                path_len = 0.0
+                for k in range(1, len(pts)):
+                    step_d = math.hypot(pts[k][1] - pts[k - 1][1], pts[k][2] - pts[k - 1][2])
+                    if step_d > step_deadband:
+                        path_len += step_d
+                agitation_speed = max(current_speed, path_len / span_ag)
+        agitation_bh_s = agitation_speed / max(float(h), 40.0)
 
         # -------------------------------------------------------------
         # A. Trajectory Curvature & Directional Jitter (Erratic Pacing)
@@ -303,9 +370,9 @@ class YOLOConvLSTMBehaviorAnalyzer:
             is_loitering = True
 
         # -------------------------------------------------------------
-        # D. Running / Sprinting
+        # D. Running / Sprinting (ignore unreliable short/flickering IDs)
         # -------------------------------------------------------------
-        is_running = (current_speed >= self.run_speed_thresh) and (cls_name == "Person")
+        is_running = speed_reliable and (current_speed >= self.run_speed_thresh) and (cls_name == "Person")
 
         # -------------------------------------------------------------
         # D2. Walking vs idle with hysteresis (body-relative threshold + smoothed switch)
@@ -362,6 +429,13 @@ class YOLOConvLSTMBehaviorAnalyzer:
         return {
             "behavior_state": behavior_state,
             "speed_px_s": round(current_speed, 1),
+            "speed_bh_s": round(speed_bh_s, 3),
+            "agitation_px_s": round(agitation_speed, 1),
+            "agitation_bh_s": round(agitation_bh_s, 3),
+            "vel_vec": (round(vx, 1), round(vy_vec, 1)),
+            "speed_reliable": speed_reliable,
+            "box_glitch": box_glitch,
+            "track_age_sec": round(track_age, 2),
             "acceleration": round(accel, 1),
             "aspect_ratio": aspect_ratio,
             "dwell_sec": round(total_dwell_sec, 1),
@@ -388,12 +462,17 @@ class YOLOConvLSTMBehaviorAnalyzer:
         interaction_links = []
 
         contact_dist_thresh = max(120.0, min(frame_w, frame_h) * 0.35)
+        fleeing_seen_tids = set()
 
         for i in range(len(persons)):
             for j in range(i + 1, len(persons)):
                 p1 = persons[i]
                 p2 = persons[j]
-                tid1, tid2 = min(p1["track_id"], p2["track_id"]), max(p1["track_id"], p2["track_id"])
+                id1, id2 = int(p1.get("track_id", -1)), int(p2.get("track_id", -1))
+                # Ignore untracked / flickering negative IDs for pairwise crime rules
+                if id1 < 0 or id2 < 0:
+                    continue
+                tid1, tid2 = min(id1, id2), max(id1, id2)
                 pair_key = (tid1, tid2)
 
                 c1 = p1["centroid"]
@@ -405,16 +484,36 @@ class YOLOConvLSTMBehaviorAnalyzer:
                 x_overlap = max(0, min(b1[2], b2[2]) - max(b1[0], b2[0]))
                 y_overlap = max(0, min(b1[3], b2[3]) - max(b1[1], b2[1]))
                 has_bbox_overlap = (x_overlap > 0) and (y_overlap > 0)
-                
+
                 x_gap = max(0, max(b1[0], b2[0]) - min(b1[2], b2[2]))
                 y_gap = max(0, max(b1[1], b2[1]) - min(b1[3], b2[3]))
                 bbox_proximity = (x_gap < 30) and (y_gap < 30)
 
                 in_contact = (dist <= contact_dist_thresh) or has_bbox_overlap or bbox_proximity
 
-                v1 = float(p1.get("speed_px_s", 0.0))
-                v2 = float(p2.get("speed_px_s", 0.0))
+                rel1 = bool(p1.get("speed_reliable", False))
+                rel2 = bool(p2.get("speed_reliable", False))
+                both_reliable = rel1 and rel2
+
+                v1 = float(p1.get("speed_px_s", 0.0)) if rel1 else 0.0
+                v2 = float(p2.get("speed_px_s", 0.0)) if rel2 else 0.0
+                h1 = float(max(40.0, b1[3] - b1[1]))
+                h2 = float(max(40.0, b2[3] - b2[1]))
+                bh1 = float(p1.get("speed_bh_s", v1 / h1)) if rel1 else 0.0
+                bh2 = float(p2.get("speed_bh_s", v2 / h2)) if rel2 else 0.0
+                ag_v1 = float(p1.get("agitation_px_s", v1)) if rel1 else 0.0
+                ag_v2 = float(p2.get("agitation_px_s", v2)) if rel2 else 0.0
+                ag_bh1 = float(p1.get("agitation_bh_s", bh1)) if rel1 else 0.0
+                ag_bh2 = float(p2.get("agitation_bh_s", bh2)) if rel2 else 0.0
                 max_v = max(v1, v2)
+                max_bh = max(bh1, bh2)
+                eff_v1, eff_v2 = max(v1, ag_v1), max(v2, ag_v2)
+                eff_bh1, eff_bh2 = max(bh1, ag_bh1), max(bh2, ag_bh2)
+
+                vx1, vy1 = p1.get("vel_vec", (0.0, 0.0)) if rel1 else (0.0, 0.0)
+                vx2, vy2 = p2.get("vel_vec", (0.0, 0.0)) if rel2 else (0.0, 0.0)
+                rel_v = math.hypot(vx1 - vx2, vy1 - vy2) if both_reliable else 0.0
+                rel_bh = rel_v / max(min(h1, h2), 40.0)
 
                 interaction_links.append({
                     "pair": (tid1, tid2),
@@ -426,76 +525,162 @@ class YOLOConvLSTMBehaviorAnalyzer:
                 })
 
                 if in_contact:
-                    mid_pt = ((c1[0] + c2[0]) / 2.0, (c1[1] + c2[1]) / 2.0)
-                    self.recent_contact_hotspots.append({
-                        "loc": mid_pt,
-                        "time": now,
-                        "peak_v": max_v,
-                        "p1_tid": tid1,
-                        "p2_tid": tid2,
-                    })
-
                     if pair_key not in self.pair_interactions:
                         self.pair_interactions[pair_key] = {
                             "first_contact": now,
                             "last_contact": now,
+                            "contact_ticks": 1,
+                            "min_contact_dist": dist,
+                            "last_dist": dist,
                             "peak_contact_speed": max_v,
-                            "scuffle_ticks": 1 if max_v > 100.0 else 0,
-                            "had_scuffle": max_v > 100.0,
+                            "peak_contact_bh": max_bh,
+                            "aggressive_ticks": 0,
+                            "flee_ticks": 0,
                         }
                     else:
                         entry = self.pair_interactions[pair_key]
+                        dist_delta = abs(dist - entry["last_dist"])
+                        entry["last_dist"] = dist
                         entry["last_contact"] = now
+                        entry["contact_ticks"] += 1
+                        entry["flee_ticks"] = 0
+                        if dist < entry["min_contact_dist"]:
+                            entry["min_contact_dist"] = dist
                         if max_v > entry["peak_contact_speed"]:
                             entry["peak_contact_speed"] = max_v
-                        if max_v > 100.0:
-                            entry["scuffle_ticks"] += 1
-                            entry["had_scuffle"] = True
+                        if max_bh > entry["peak_contact_bh"]:
+                            entry["peak_contact_bh"] = max_bh
+
+                        # Record contact hotspot only after sustained/real multi-frame proximity (ignores 1-frame glitches)
+                        if entry["contact_ticks"] >= 3 or (now - entry["first_contact"]) >= 0.15:
+                            mid_pt = ((c1[0] + c2[0]) / 2.0, (c1[1] + c2[1]) / 2.0)
+                            self.recent_contact_hotspots.append({
+                                "loc": mid_pt,
+                                "time": now,
+                                "peak_v": entry["peak_contact_speed"],
+                                "peak_bh": entry["peak_contact_bh"],
+                                "p1_tid": tid1,
+                                "p2_tid": tid2,
+                            })
+
+                        # Fight requires BOTH tracks reliable, sustained body-relative aggressive motion,
+                        # AND opposing/chaotic relative kinematics (not calm standing or walking side-by-side)
+                        p1_err = p1.get("behavior_state") == "ERRATIC_PACING"
+                        p2_err = p2.get("behavior_state") == "ERRATIC_PACING"
+                        both_active = (eff_bh1 >= 0.22 and eff_bh2 >= 0.22 and max(eff_bh1, eff_bh2) >= 0.55 and max(eff_v1, eff_v2) >= 95.0)
+                        chaotic_or_opposing = (rel_bh >= 0.35 or p1_err or p2_err or dist_delta >= 8.0)
+
+                        if both_reliable and both_active and chaotic_or_opposing:
+                            entry["aggressive_ticks"] += 1
+                        else:
+                            entry["aggressive_ticks"] = max(0, entry["aggressive_ticks"] - 1)
 
                         contact_dur = now - entry["first_contact"]
-                        if contact_dur >= 1.0 and entry["scuffle_ticks"] >= 4 and v1 > 35.0 and v2 > 35.0:
+                        if contact_dur >= 1.2 and entry["aggressive_ticks"] >= 6:
                             is_fight = True
                             self.fight_latch_until = now + 4.5
-                            self.fight_event_details = f"Physical Altercation: Subjects #{tid1} and #{tid2} in violent contact scuffle ({int(max_v)} px/s)"
+                            self.fight_event_details = (
+                                f"Physical Altercation: Subjects #{tid1} and #{tid2} in sustained aggressive struggle ({int(max(eff_v1, eff_v2))} px/s)"
+                            )
                             self.active_fight_pair = pair_key
                 else:
                     if pair_key in self.pair_interactions:
                         entry = self.pair_interactions[pair_key]
                         time_since_contact = now - entry["last_contact"]
 
-                        if time_since_contact < 3.5:
-                            is_fleeing = (max_v >= 130.0) or (abs(v1 - v2) > 70.0 and max_v > 95.0)
-                            if (entry["had_scuffle"] or max_v > 110.0) and is_fleeing:
-                                is_theft = True
-                                self.theft_latch_until = now + 5.0
-                                flee_id = p1["track_id"] if v1 >= v2 else p2["track_id"]
-                                vict_id = p2["track_id"] if v1 >= v2 else p1["track_id"]
+                        # Clear separation check: boxes no longer overlap and moved clearly apart
+                        clear_separation = (
+                            (not has_bbox_overlap)
+                            and (x_gap >= 15 or y_gap >= 15 or dist > max(entry["min_contact_dist"] + 40.0, 120.0))
+                        )
 
-                                item_note = "phone/valuable"
-                                for itm in items:
-                                    ic = itm["centroid"]
-                                    if math.hypot(ic[0] - c2[0], ic[1] - c2[1]) < 90 or math.hypot(ic[0] - c1[0], ic[1] - c1[1]) < 90:
-                                        item_note = str(itm["class_name"]).lower()
-                                        break
+                        if time_since_contact < 3.5 and entry["contact_ticks"] >= 3 and clear_separation:
+                            # Pick fastest reliable participant as potential fleeing suspect
+                            cand = None
+                            other = None
+                            if rel1 and (not rel2 or bh1 >= bh2):
+                                cand, other = p1, p2
+                            elif rel2:
+                                cand, other = p2, p1
 
-                                self.theft_event_details = f"Phone/Object Snatching: Subject #{flee_id} grabbed {item_note} from #{vict_id} and sprinting away at {int(max_v)} px/s"
-                                self.active_theft_pair = pair_key
+                            if cand is not None and other is not None:
+                                c_v = float(cand.get("speed_px_s", 0.0))
+                                c_bh = float(cand.get("speed_bh_s", 0.0))
+                                o_bh = float(other.get("speed_bh_s", 0.0)) if bool(other.get("speed_reliable", False)) else 0.0
+                                cvx, cvy = cand.get("vel_vec", (0.0, 0.0))
+                                cc, oc = cand["centroid"], other["centroid"]
+                                moving_away = ((cc[0] - oc[0]) * cvx + (cc[1] - oc[1]) * cvy) > 0.0
+
+                                is_suspicious_flee = (
+                                    c_bh >= 0.72
+                                    and c_v >= 115.0
+                                    and moving_away
+                                    and (abs(c_bh - o_bh) >= 0.30 or c_bh >= 0.90)
+                                )
+                                if is_suspicious_flee:
+                                    entry["flee_ticks"] += 1
+                                else:
+                                    entry["flee_ticks"] = max(0, entry["flee_ticks"] - 1)
+
+                                if entry["flee_ticks"] >= 3:
+                                    is_theft = True
+                                    self.theft_latch_until = now + 5.0
+                                    flee_id = cand["track_id"]
+                                    vict_id = other["track_id"]
+
+                                    item_note = "phone/valuable"
+                                    for itm in items:
+                                        ic = itm["centroid"]
+                                        if math.hypot(ic[0] - c2[0], ic[1] - c2[1]) < 90 or math.hypot(ic[0] - c1[0], ic[1] - c1[1]) < 90:
+                                            item_note = str(itm["class_name"]).lower()
+                                            break
+
+                                    self.theft_event_details = (
+                                        f"Phone/Object Snatching: Subject #{flee_id} grabbed {item_note} from #{vict_id} "
+                                        f"and sprinting away at {int(c_v)} px/s"
+                                    )
+                                    self.active_theft_pair = pair_key
+                        else:
+                            entry["flee_ticks"] = max(0, entry["flee_ticks"] - 1)
 
                         if time_since_contact > 6.0:
                             del self.pair_interactions[pair_key]
 
+        # Hotspot getaway fallback (handles ByteTrack ID reassignment after contact/occlusion)
         for p in persons:
+            tid = int(p.get("track_id", -1))
+            if tid < 0 or not bool(p.get("speed_reliable", False)):
+                continue
             p_spd = float(p.get("speed_px_s", 0.0))
-            if p_spd >= 135.0:
+            p_bh = float(p.get("speed_bh_s", 0.0))
+            if p_bh >= 0.75 and p_spd >= 115.0:
                 p_c = p["centroid"]
+                pvx, pvy = p.get("vel_vec", (0.0, 0.0))
+                matched_hs = False
                 for hs in reversed(self.recent_contact_hotspots):
                     if (now - hs["time"]) <= 3.5:
-                        d_from_hs = math.hypot(p_c[0] - hs["loc"][0], p_c[1] - hs["loc"][1])
-                        if d_from_hs > 50.0 and (hs["peak_v"] > 100.0 or p_spd >= 150.0):
-                            is_theft = True
-                            self.theft_latch_until = now + 5.0
-                            self.theft_event_details = f"Phone/Object Snatching: Subject #{p['track_id']} snatched item and sprinting away at {int(p_spd)} px/s"
+                        dx_hs = p_c[0] - hs["loc"][0]
+                        dy_hs = p_c[1] - hs["loc"][1]
+                        d_from_hs = math.hypot(dx_hs, dy_hs)
+                        moving_away = (dx_hs * pvx + dy_hs * pvy) > 0.0
+                        if d_from_hs >= 70.0 and moving_away:
+                            matched_hs = True
                             break
+                if matched_hs:
+                    fleeing_seen_tids.add(tid)
+                    self.flee_confirm_ticks[tid] = self.flee_confirm_ticks.get(tid, 0) + 1
+                    if self.flee_confirm_ticks[tid] >= 3:
+                        is_theft = True
+                        self.theft_latch_until = now + 5.0
+                        self.theft_event_details = (
+                            f"Phone/Object Snatching: Subject #{tid} separated after interaction and sprinting away at {int(p_spd)} px/s"
+                        )
+
+        for tid in list(self.flee_confirm_ticks.keys()):
+            if tid not in fleeing_seen_tids:
+                self.flee_confirm_ticks[tid] = max(0, self.flee_confirm_ticks[tid] - 1)
+                if self.flee_confirm_ticks[tid] == 0:
+                    del self.flee_confirm_ticks[tid]
 
         if now < self.theft_latch_until:
             is_theft = True
@@ -613,6 +798,11 @@ class YOLOConvLSTMBehaviorAnalyzer:
 
             item = dict(det)
             item["speed_px_s"] = current_speed
+            item["speed_bh_s"] = b_eval["speed_bh_s"]
+            item["agitation_px_s"] = b_eval["agitation_px_s"]
+            item["agitation_bh_s"] = b_eval["agitation_bh_s"]
+            item["vel_vec"] = b_eval["vel_vec"]
+            item["speed_reliable"] = b_eval["speed_reliable"]
             item["is_moving"] = b_eval["is_moving"]
             item["zones_occupied"] = zones_occupied
             item["dwell_times"] = dwell_times
@@ -633,6 +823,7 @@ class YOLOConvLSTMBehaviorAnalyzer:
                     self.move_ema.pop(tid, None)
                     self.move_state.pop(tid, None)
                     self.move_last_t.pop(tid, None)
+                    self.flee_confirm_ticks.pop(tid, None)
 
         # 3b. Evaluate Multi-Person Spatiotemporal Interactions (Theft, Snatch, Fight)
         person_dets = [d for d in enriched_detections if d.get("class_name") == "Person"]

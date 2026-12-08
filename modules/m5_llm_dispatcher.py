@@ -158,35 +158,27 @@ class LLMCognitiveDispatcher:
     }
 
     def _run_neural_reasoning(self, telemetry: Dict[str, Any], threat_score: float, rule_id: str) -> Dict[str, Any]:
-        convlstm_view = {
-            "behavior": telemetry.get("convlstm_behavior", "NORMAL_WALKING"),
-            "spatiotemporal_anomaly": telemetry.get("spatiotemporal_anomaly", 0.0),
-            "energy": telemetry.get("convlstm_energy", 0.0),
-            "summary": telemetry.get("behavior_summary", ""),
-        }
-        yamnet_view = {
-            "top_sound": telemetry.get("audio_event", "Silence"),
-            "category": telemetry.get("audio_category", "Normal Ambient"),
-            "db_level": telemetry.get("audio_db", -65.0),
-            "dominant_hz": telemetry.get("dominant_hz", 0.0),
-            "voice_detected": telemetry.get("voice_detected", False),
-        }
+        conv_beh = telemetry.get("convlstm_behavior", "NORMAL_WALKING")
+        anomaly = telemetry.get("spatiotemporal_anomaly", 0.0)
+        beh_summary = telemetry.get("behavior_summary", "")
+        audio_event = telemetry.get("audio_event", "Silence")
+        audio_cat = telemetry.get("audio_category", "Normal Ambient")
+        audio_threat = telemetry.get("audio_threat", 0.05)
+        audio_db = telemetry.get("audio_db", -65.0)
+        dominant_hz = telemetry.get("dominant_hz", 0.0)
+        persons = telemetry.get("yolo_persons", 0)
+        zone = telemetry.get("zone_breach", "None")
+
         prompt = (
-            f"You are the Chief Security Dispatcher AI. Evaluate the live outputs of ConvLSTM and Google YAMNet:\n"
-            f"1. ConvLSTM Output: {json.dumps(convlstm_view)}\n"
-            f"2. Google YAMNet Output: {json.dumps(yamnet_view)}\n"
-            f"3. Full Telemetry JSON: {json.dumps(telemetry)}\n"
-            f"Fused Threat Score: {threat_score:.2f} | Triggered Rule: {rule_id}\n\n"
-            f"Correlate the ConvLSTM motion/behavior output and Google YAMNet acoustic output, then decide the action.\n"
-            f"Respond ONLY in valid JSON with this exact schema:\n"
-            f'{{"incident_type": "...", "human_reasoning": "...", "decided_action": "...", "dispatch_brief": "..."}}\n'
-            f"Permitted actions: 'MONITOR_ONLY', 'ISSUE_INTERCOM_WARNING', 'DISPATCH_SECURITY_PATROL', "
-            f"'TRIGGER_EMERGENCY_SIREN_PROTOCOL', 'ALERT_SECURITY_THEFT_IN_PROGRESS_AND_INTERCEPT_FLEEING_SUSPECT', "
-            f"'LOCK_SECTOR_DOORS_AND_SOUND_ALARM', 'LOCKDOWN_ALL_SECTORS_AND_DISPATCH_ARMED_SECURITY'."
+            f"Google YAMNet Audio: {audio_event} | Category: {audio_cat} | Level: {audio_db} dB | {dominant_hz} Hz | Audio Threat: {audio_threat:.2f}\n"
+            f"ConvLSTM Motion: {conv_beh} | Anomaly: {anomaly:.2f} | Summary: {beh_summary}\n"
+            f"Context: Persons={persons}, Zone={zone}, FusedScore={threat_score:.2f}, Rule={rule_id}\n"
+            f"Correlate Google YAMNet audio and ConvLSTM motion into valid JSON with keys: "
+            f"incident_type, human_reasoning, decided_action, dispatch_brief."
         )
 
         messages = [
-            {"role": "system", "content": "You are a professional security dispatcher reasoner. Output ONLY a valid JSON object."},
+            {"role": "system", "content": "You are a security dispatcher AI. Output ONLY one valid JSON object summarizing the audio and motion telemetry."},
             {"role": "user", "content": prompt},
         ]
         text = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -195,7 +187,7 @@ class LLMCognitiveDispatcher:
         with torch.inference_mode():
             outputs = self.model.generate(
                 **inputs,
-                max_new_tokens=140,
+                max_new_tokens=72,
                 do_sample=False,
             )
         raw_output = self.tokenizer.decode(outputs[0][len(inputs.input_ids[0]):], skip_special_tokens=True).strip()
@@ -206,28 +198,93 @@ class LLMCognitiveDispatcher:
         if start != -1 and end > start:
             try:
                 parsed = json.loads(raw_output[start:end + 1])
-                if isinstance(parsed, dict) and "decided_action" in parsed:
-                    fb = self._deterministic_fallback(telemetry, threat_score, rule_id)
-                    raw_act = str(parsed.get("decided_action", "")).strip().upper()
-                    if raw_act not in self.PERMITTED_ACTIONS:
-                        parsed["decided_action"] = fb["decided_action"]
-                    else:
-                        parsed["decided_action"] = raw_act
-                    if not parsed.get("incident_type") or (
-                        threat_score < 0.25
-                        and parsed["decided_action"] == "MONITOR_ONLY"
-                        and ("breach" in str(parsed.get("incident_type", "")).lower() or "theft" in str(parsed.get("incident_type", "")).lower())
-                    ):
-                        parsed["incident_type"] = fb["incident_type"]
-                    if not parsed.get("human_reasoning"):
-                        parsed["human_reasoning"] = fb["human_reasoning"]
-                    if not parsed.get("dispatch_brief"):
-                        parsed["dispatch_brief"] = fb["dispatch_brief"]
-                    return parsed
+                if isinstance(parsed, dict) and ("human_reasoning" in parsed or "decided_action" in parsed):
+                    return self._align_decision_with_telemetry(parsed, telemetry, threat_score, rule_id)
             except Exception:
                 pass
 
         return self._deterministic_fallback(telemetry, threat_score, rule_id)
+
+    def _align_decision_with_telemetry(
+        self,
+        parsed: Dict[str, Any],
+        telemetry: Dict[str, Any],
+        threat_score: float,
+        rule_id: str,
+    ) -> Dict[str, Any]:
+        """Ensures parsed LLM JSON respects permitted actions and never drops or hallucinates threats."""
+        fb = self._deterministic_fallback(telemetry, threat_score, rule_id)
+
+        raw_act = str(parsed.get("decided_action", "")).strip().upper()
+        if threat_score < 0.35:
+            parsed["decided_action"] = "MONITOR_ONLY"
+        elif raw_act not in self.PERMITTED_ACTIONS or (threat_score >= 0.70 and raw_act in ("MONITOR_ONLY", "ISSUE_INTERCOM_WARNING")):
+            parsed["decided_action"] = fb["decided_action"]
+        else:
+            parsed["decided_action"] = raw_act
+
+        audio_text = f"{telemetry.get('audio_event', '')} {telemetry.get('audio_category', '')}".lower()
+        audio_threat = float(telemetry.get("audio_threat", 0.05))
+        reasoning = str(parsed.get("human_reasoning", "")).strip()
+        brief = str(parsed.get("dispatch_brief", "")).strip()
+        inc_type = str(parsed.get("incident_type", "")).strip()
+        combined_text = f"{inc_type} {reasoning} {brief}".lower()
+
+        # Verify specific active acoustic threat is actually reported
+        required_audio_terms = None
+        if "gun" in audio_text or "explos" in audio_text or audio_threat >= 0.99:
+            required_audio_terms = ("gun", "shot", "fire", "ballistic", "explos")
+        elif "siren" in audio_text or "alarm" in audio_text:
+            required_audio_terms = ("siren", "alarm")
+        elif "glass" in audio_text or "shatter" in audio_text:
+            required_audio_terms = ("glass", "shatter")
+        elif "scream" in audio_text or "shout" in audio_text:
+            required_audio_terms = ("scream", "shout", "distress")
+
+        if required_audio_terms is not None:
+            if not any(t in reasoning.lower() for t in required_audio_terms):
+                return fb
+            if "without violation" in combined_text or "no anomalies" in combined_text:
+                return fb
+            if not inc_type or inc_type.upper() in self.PERMITTED_ACTIONS or "normal" in inc_type.lower() or "baseline" in inc_type.lower():
+                parsed["incident_type"] = fb["incident_type"]
+            if not any(t in brief.lower() for t in required_audio_terms):
+                parsed["dispatch_brief"] = fb["dispatch_brief"]
+
+        # Verify specific active ConvLSTM/behavioral threat is actually reported
+        conv_beh = str(telemetry.get("convlstm_behavior", "")).upper()
+        behavior_terms_map = {
+            "THEFT_SNATCHING_ROBBERY": ("theft", "snatch", "robbery", "grab", "steal"),
+            "PHYSICAL_STRUGGLE_FIGHT": ("fight", "altercation", "struggle", "scuffle", "brawl"),
+            "SUDDEN_FALL_COLLAPSE": ("fall", "collapse", "collapsed", "floor"),
+            "RUNNING_FLEEING": ("run", "running", "sprint", "flee", "fleeing"),
+            "ANOMALOUS_MOTION": ("anomal", "convlstm", "unusual", "abnormal"),
+            "ERRATIC_PACING": ("erratic", "pacing", "agitat", "chaotic"),
+            "LOITERING_LINGERING": ("loiter", "linger", "dwell"),
+            "RESTRICTED_INTRUSION": ("intrusion", "restricted", "zone", "perimeter"),
+        }
+        required_beh_terms = behavior_terms_map.get(conv_beh)
+        if required_beh_terms is not None:
+            if not any(t in combined_text for t in required_beh_terms):
+                return fb
+            if "no immediate threat" in combined_text or "no threat" in combined_text:
+                return fb
+            if not inc_type or inc_type.lower() in ("person", "person detection", "normal", "baseline") or inc_type.upper() in self.PERMITTED_ACTIONS:
+                parsed["incident_type"] = fb["incident_type"]
+
+        # Guard against calm-baseline hallucinations
+        if threat_score < 0.25:
+            hallucinated_threats = ("gun", "shot", "siren", "alarm", "theft", "snatch", "robbery", "breach", "lockdown", "fight", "scream", "glass", "intrusion")
+            if any(w in combined_text for w in hallucinated_threats):
+                return fb
+
+        if not inc_type or inc_type.upper() in self.PERMITTED_ACTIONS:
+            parsed["incident_type"] = fb["incident_type"]
+        if not reasoning:
+            parsed["human_reasoning"] = fb["human_reasoning"]
+        if not brief:
+            parsed["dispatch_brief"] = fb["dispatch_brief"]
+        return parsed
 
     def _deterministic_fallback(self, telemetry: Dict[str, Any], threat_score: float, rule_id: str) -> Dict[str, Any]:
         zone = telemetry.get("zone_breach", "None")
@@ -243,9 +300,9 @@ class LLMCognitiveDispatcher:
         if threat_score >= 0.95 or "Gunshot" in audio_cat:
             return {
                 "incident_type": "CRITICAL_ARMED_HOSTILE_INTRUSION",
-                "human_reasoning": f"Acoustic ballistic signature ({audio_event}, {dominant_hz} Hz) detected in camera sector. Cross-modal validation confirms extreme threat requiring immediate tactical lockdown.",
+                "human_reasoning": f"Google YAMNet detected ballistic signature ({audio_event}, {dominant_hz} Hz) while ConvLSTM reports {conv_beh}. Cross-modal evaluation confirms extreme threat requiring immediate tactical lockdown.",
                 "decided_action": "LOCKDOWN_ALL_SECTORS_AND_DISPATCH_ARMED_SECURITY" if weapons else "LOCK_SECTOR_DOORS_AND_SOUND_ALARM",
-                "dispatch_brief": "Initiate emergency facility lockdown. Seal sector access doors. Alert Armed Tactical Response.",
+                "dispatch_brief": f"Gunshot/ballistic acoustic alert ({audio_event})! Seal sector access doors and alert Armed Tactical Response.",
             }
         elif conv_beh == "THEFT_SNATCHING_ROBBERY" or rule_id.startswith("R02B"):
             return {

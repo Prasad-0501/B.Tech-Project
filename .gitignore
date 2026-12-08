@@ -26,4 +26,6 @@ Thumbs.db
 
 # Scratch & Temporary
 scratch/
+data/
+datasets/
 
