@@ -47,6 +47,7 @@ pydantic==2.13.5
 pydantic_core==2.46.5
 Pygments==2.21.0
 pyparsing==3.3.3
+pyserial==3.5
 python-dateutil==2.9.0.post0
 python-multipart==0.0.32
 PyYAML==6.0.3

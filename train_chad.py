@@ -43,6 +43,7 @@ from modules.convlstm_anomaly import (  # noqa: E402
     ConvLSTMAnomalyDetector,
     ConvLSTMPredictor,
     TensorBuilder,
+    load_checkpoint,
     pick_device,
     quantize,
     rolling_sustained,
@@ -503,8 +504,13 @@ def main() -> None:
     p.add_argument("--batch", type=int, default=16)
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--patience", type=int, default=5)
+    p.add_argument("--target-fpr", type=float, default=0.20, help="Validation normal FPR target used for norm=0.50 calibration (default: 0.20)")
+    p.add_argument("--recalibrate-only", action="store_true", help="Load existing checkpoint weights and only recalibrate threshold on validation clips + evaluate on test")
     p.add_argument("--device", default="auto")
     args = p.parse_args()
+
+    if not (0.0 < args.target_fpr < 0.5):
+        sys.exit(f"ERROR: --target-fpr must be in (0, 0.5), got {args.target_fpr}")
 
     out_path = Path(args.out)
     if out_path.resolve() == (BASE_DIR / "models" / "convlstm_ae.pt").resolve():
@@ -529,21 +535,28 @@ def main() -> None:
     )
 
     device = pick_device(args.device)
-    model, train_summary = train_with_early_stopping(
-        train_streams,
-        val_streams,
-        device=device,
-        max_steps=args.max_steps,
-        batch=args.batch,
-        seq_len=SEQ_LEN,
-        eval_every=args.eval_every,
-        patience=args.patience,
-    )
+    if args.recalibrate_only:
+        if not out_path.is_file():
+            sys.exit(f"ERROR: --recalibrate-only requires existing checkpoint at {out_path}")
+        model, _, old_meta = load_checkpoint(out_path, device)
+        train_summary = old_meta.get("train_summary", {})
+        print(f"\n[Recalibrate] Loaded existing weights from {out_path} (best_step={train_summary.get('best_step')})", flush=True)
+    else:
+        model, train_summary = train_with_early_stopping(
+            train_streams,
+            val_streams,
+            device=device,
+            max_steps=args.max_steps,
+            batch=args.batch,
+            seq_len=SEQ_LEN,
+            eval_every=args.eval_every,
+            patience=args.patience,
+        )
 
-    cal = calibrate_on_validation(model, device, val_streams, target_fpr=0.01)
+    cal = calibrate_on_validation(model, device, val_streams, target_fpr=args.target_fpr)
     print(
-        f"\n[Calibration] Validation-only (n={int(cal['n'])} active steps): "
-        f"median={cal['median']:.4f}, p95={cal['p95']:.4f}, p99(norm=0.50)={cal['p99']:.4f}",
+        f"\n[Calibration] Validation-only (n={int(cal['n'])} active steps, target_fpr={args.target_fpr:.2f}): "
+        f"median={cal['median']:.4f}, p95={cal['p95']:.4f}, thr(norm=0.50)={cal['p99']:.4f}",
         flush=True,
     )
 
@@ -552,6 +565,7 @@ def main() -> None:
     meta = {
         "source": "CHAD_Split1",
         "input_mode": "detections",
+        "calibration_target_fpr": float(args.target_fpr),
         "train_videos": len(train_names),
         "val_videos": len(val_names),
         "test_videos": len(test_data),

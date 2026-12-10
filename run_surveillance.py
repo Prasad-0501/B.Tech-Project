@@ -37,6 +37,7 @@ from modules.m3_audio_ast import AudioStreamManager, AUDIO_SAMPLES_DIR
 from modules.m4_fusion_engine import MultiModalFusionEngine, SNAPSHOTS_DIR
 from modules.m4_rule_fusion import RuleBasedFusionEngine
 from modules.m5_llm_dispatcher import LLMCognitiveDispatcher
+from modules.iot_buzzer import SmartGuardIoTController
 
 app = FastAPI(title="SmartGuard Multi-Modal Edge AI Surveillance")
 
@@ -51,6 +52,7 @@ AUDIO_MGR: Optional[AudioStreamManager] = None
 FUSION: MultiModalFusionEngine = MultiModalFusionEngine()
 RULE_ENGINE: RuleBasedFusionEngine = RuleBasedFusionEngine()
 LLM_DISPATCHER: Optional[LLMCognitiveDispatcher] = None
+IOT_BUZZER: SmartGuardIoTController = SmartGuardIoTController()
 LLM_LOCK = threading.Lock()
 LLM_WAKE_EVENT = threading.Event()
 LLM_WORKER_RUNNING = False
@@ -109,6 +111,15 @@ def _execute_llm_action(decision: Dict[str, Any], score: float, rule_id: str, te
             f"Reason: {decision.get('human_reasoning', '')}",
             flush=True,
         )
+    if IOT_BUZZER is not None:
+        with LLM_LOCK:
+            t_lvl = str(LATEST_LLM_STATE.get("threat_level", "NORMAL"))
+        IOT_BUZZER.update_from_surveillance(
+            threat_level=t_lvl,
+            decided_action=action,
+            fused_score=score,
+            behavior=str(telemetry.get("convlstm_behavior", "")),
+        )
     return status
 
 
@@ -136,20 +147,59 @@ def _build_llm_telemetry(raw_dets: List[Dict[str, Any]], b_data: Dict[str, Any],
 def _sync_fusion_and_llm_state(raw_dets: List[Dict[str, Any]], b_data: Dict[str, Any], a_data: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Computes fusion/rule outputs and updates LATEST_FUSION_RESULT & LATEST_LLM_STATE."""
     global LATEST_FUSION_RESULT
+    if IOT_BUZZER.should_damp_live_mic(a_data.get("source", "")):
+        if str(a_data.get("surveillance_category", "")) == "Siren / Security Alarm":
+            a_data = dict(a_data)
+            a_data["surveillance_category"] = "Normal Ambient"
+            a_data["threat_score"] = 0.05
     fusion_res = FUSION.fuse(
         visual_data={"detections": raw_dets},
         behavior_data=b_data,
         audio_data=a_data,
     )
     rule_res = RULE_ENGINE.evaluate({"detections": raw_dets}, b_data, a_data)
-    llm_score = max(float(fusion_res.get("fused_score", 0.05)), float(rule_res.get("fused_score", 0.05)))
+    rule_score = float(rule_res.get("fused_score", 0.05))
+    llm_score = max(float(fusion_res.get("fused_score", 0.05)), rule_score)
     llm_telem = _build_llm_telemetry(raw_dets, b_data, a_data, rule_res)
+    eff_threat = rule_res.get("threat_level", fusion_res.get("threat_level", "NORMAL"))
+    if fusion_res.get("threat_level") == "CRITICAL":
+        eff_threat = "CRITICAL"
+    elif eff_threat != "CRITICAL" and fusion_res.get("threat_level") == "WARNING":
+        eff_threat = "WARNING"
+
+    # Keep dashboard Fusion Dial & incident logger synchronized with deterministic Rule Engine escalations
+    fusion_res["fused_score"] = round(llm_score, 2)
+    fusion_res["threat_level"] = eff_threat
+    if rule_score >= float(fusion_res.get("behavior_score", 0.0)) and rule_res.get("rule_id", "") != "R17_SECURE_AMBIENT_BASELINE":
+        fusion_res["behavior_score"] = round(max(float(fusion_res.get("behavior_score", 0.05)), float(b_data.get("threat_score", 0.05))), 2)
+        if rule_res.get("reasoning"):
+            fusion_res["summary"] = str(rule_res["reasoning"])
+    if eff_threat in ("WARNING", "CRITICAL") and not fusion_res.get("should_record", False):
+        now_ts = time.time()
+        if now_ts - FUSION.last_incident_time > FUSION.incident_cooldown_sec:
+            FUSION.last_incident_time = now_ts
+            fusion_res["should_record"] = True
+            if not fusion_res.get("summary"):
+                fusion_res["summary"] = str(rule_res.get("reasoning") or fusion_res.get("behavior_desc", "Security Event"))
+
+    prev_threat = "NORMAL"
     with LLM_LOCK:
+        prev_threat = str(LATEST_LLM_STATE.get("threat_level", "NORMAL"))
         LATEST_LLM_STATE["telemetry"] = llm_telem
         LATEST_LLM_STATE["fused_score"] = llm_score
         LATEST_LLM_STATE["rule_id"] = rule_res.get("rule_id", "R17_SECURE_AMBIENT_BASELINE")
-        LATEST_LLM_STATE["threat_level"] = rule_res.get("threat_level", fusion_res.get("threat_level", "NORMAL"))
+        LATEST_LLM_STATE["threat_level"] = eff_threat
         cur_dec = dict(LATEST_LLM_DECISION)
+
+    if eff_threat == "CRITICAL" and prev_threat != "CRITICAL":
+        LLM_WAKE_EVENT.set()
+
+    IOT_BUZZER.update_from_surveillance(
+        threat_level=eff_threat,
+        decided_action=str(cur_dec.get("decided_action", "MONITOR_ONLY")),
+        fused_score=llm_score,
+        behavior=str(b_data.get("primary_behavior", "")),
+    )
 
     fusion_res["detections"] = raw_dets
     fusion_res["b_data"] = b_data
@@ -231,8 +281,9 @@ def on_startup():
     print("=" * 70, flush=True)
 
     LLM_DISPATCHER = LLMCognitiveDispatcher()
+    IOT_BUZZER.start()
     STREAM = ZeroLagVideoStream(source=0, width=640, height=480)
-    TRACKER = YOLOTrackerEngine(conf_threshold=0.45, imgsz=416)
+    TRACKER = YOLOTrackerEngine(conf_threshold=0.35, imgsz=416)
     TRACKER.start_async_worker(STREAM)
     AUDIO_MGR = AudioStreamManager()
     LLM_WORKER_RUNNING = True
@@ -252,6 +303,7 @@ def on_shutdown():
         STREAM.stop()
     if AUDIO_MGR:
         AUDIO_MGR.stop()
+    IOT_BUZZER.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +312,7 @@ def on_shutdown():
 def mjpeg_generator():
     global LATEST_FUSION_RESULT
     last_fid = -1
+    last_loop = -1
     encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 82]
 
     while True:
@@ -267,6 +320,12 @@ def mjpeg_generator():
             if STREAM is None or TRACKER is None or AUDIO_MGR is None:
                 time.sleep(0.02)
                 continue
+
+            cur_loop = getattr(STREAM, "loop_count", 0)
+            if last_loop != -1 and cur_loop != last_loop:
+                TRACKER.reset_tracking()
+                BEHAVIOR.reset_state()
+            last_loop = cur_loop
 
             pkt = STREAM.read()
             if pkt is None or pkt.frame_id == last_fid:
@@ -285,7 +344,8 @@ def mjpeg_generator():
             fw = frame.shape[1]
             fh = frame.shape[0]
             det_ver = getattr(state, "version", None)
-            b_data = BEHAVIOR.update(camera_frame=frame, detections=raw_dets, frame_w=fw, frame_h=fh, det_version=det_ver)
+            det_ts = getattr(state, "frame_ts", None)
+            b_data = BEHAVIOR.update(camera_frame=frame, detections=raw_dets, frame_w=fw, frame_h=fh, timestamp=det_ts, det_version=det_ver)
 
             # 3. Audio AI (Google YAMNet)
             a_data = AUDIO_MGR.get_state()
@@ -399,6 +459,7 @@ def get_telemetry():
         "behavior_desc": LATEST_FUSION_RESULT.get("behavior_desc", "Normal Movement"),
         "detected_count": len(raw_dets),
         "detections": raw_dets,
+        "iot": IOT_BUZZER.get_state(),
     }
 
 
@@ -452,6 +513,61 @@ def force_reason():
 @app.get("/api/incidents")
 def get_incidents():
     return FUSION.get_recent_incidents(limit=10)
+
+
+@app.get("/api/iot/status")
+def iot_status():
+    return {"ok": True, "iot": IOT_BUZZER.get_state()}
+
+
+@app.post("/api/iot/buzzer/test")
+def iot_buzzer_test():
+    return {"ok": True, "iot": IOT_BUZZER.trigger_test(duration_s=1.5)}
+
+
+@app.post("/api/iot/buzzer/silence")
+def iot_buzzer_silence():
+    return {"ok": True, "iot": IOT_BUZZER.silence(cooldown_s=12.0)}
+
+
+@app.post("/api/iot/buzzer/arm")
+def iot_buzzer_arm(enabled: bool = Query(...)):
+    return {"ok": True, "iot": IOT_BUZZER.set_armed(enabled)}
+
+
+@app.post("/api/iot/buzzer/browser")
+def iot_buzzer_browser(enabled: bool = Query(...)):
+    return {"ok": True, "iot": IOT_BUZZER.set_browser_enabled(enabled)}
+
+
+@app.post("/api/iot/buzzer/pc_speaker")
+def iot_buzzer_pc_speaker(enabled: bool = Query(...)):
+    return {"ok": True, "iot": IOT_BUZZER.set_pc_speaker_enabled(enabled)}
+
+
+@app.post("/api/iot/buzzer/mode")
+def iot_buzzer_mode(mode: str = Query("active")):
+    return {"ok": True, "iot": IOT_BUZZER.set_buzzer_mode(mode)}
+
+
+@app.post("/api/iot/gate/close")
+def iot_gate_close():
+    return {"ok": True, "iot": IOT_BUZZER.close_gate()}
+
+
+@app.post("/api/iot/gate/open")
+def iot_gate_open():
+    return {"ok": True, "iot": IOT_BUZZER.open_gate(cooldown_s=10.0)}
+
+
+@app.post("/api/iot/gate/auto")
+def iot_gate_auto(enabled: bool = Query(...)):
+    return {"ok": True, "iot": IOT_BUZZER.set_gate_auto_lock(enabled)}
+
+
+@app.post("/api/iot/reconnect")
+def iot_reconnect():
+    return {"ok": True, "iot": IOT_BUZZER.reconnect()}
 
 
 @app.post("/api/switch_video")
@@ -691,6 +807,41 @@ def index_page():
         <button class="btn btn-primary" style="width:100%;" onclick="forceReason()">⚡ Evaluate ConvLSTM + YAMNet with LLM Now</button>
       </div>
 
+      <!-- IoT Smart Buzzer, Auto-Gate & Status LEDs -->
+      <div class="card">
+        <div class="card-title">
+          <span>🚨 IoT Smart Buzzer, Gate & LEDs (Arduino + Browser)</span>
+          <span id="iotConnBadge" style="color:var(--warning);font-size:11px;text-transform:none;">Checking COM...</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;background:#0d131f;border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:8px;">
+          <div>
+            <div style="font-size:11px;color:#94a3b8;">Siren & LED State</div>
+            <div id="iotSirenState" style="font-size:15px;font-weight:800;color:var(--accent);">IDLE / ARMED</div>
+            <div id="iotReasonText" style="font-size:11px;color:#94a3b8;margin-top:2px;">Triggers on THEFT / CRITICAL / LOCKDOWN</div>
+          </div>
+          <span id="iotModeTag" class="badge badge-safe">ACTIVE 5V</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;background:#0d131f;border:1px solid var(--border);border-radius:8px;padding:10px;margin-bottom:10px;">
+          <div>
+            <div style="font-size:11px;color:#94a3b8;">Automatic Gate (Servo D9) & LEDs (D10/D11)</div>
+            <div id="iotGateState" style="font-size:14px;font-weight:800;color:var(--accent);">🚧 GATE OPEN (0°)</div>
+          </div>
+          <span id="iotLedBadge" class="badge badge-safe">🟢 GREEN ON</span>
+        </div>
+        <div class="controls-bar" style="margin-top:0;">
+          <button class="btn btn-primary" onclick="iotAction('/api/iot/buzzer/test')">🔔 Test Buzzer</button>
+          <button class="btn" style="background:#7f1d1d;border-color:#ef4444;" onclick="iotAction('/api/iot/buzzer/silence')">🔇 Silence</button>
+          <button class="btn" style="background:#7f1d1d;border-color:#f59e0b;" onclick="iotAction('/api/iot/gate/close')">🔒 Close Gate</button>
+          <button class="btn btn-primary" onclick="iotAction('/api/iot/gate/open')">🔓 Open Gate</button>
+          <button class="btn" id="iotGateAutoBtn" onclick="toggleGateAuto()">⚡ Auto-Gate: ON</button>
+          <button class="btn" id="iotArmBtn" onclick="toggleIotArm()">🛡️ Mute All</button>
+          <button class="btn" id="iotModeBtn" onclick="toggleIotMode()">⚙️ Mode: Active</button>
+          <button class="btn" id="iotBrowserBtn" onclick="toggleIotBrowser()">🔊 Browser: ON</button>
+          <button class="btn" id="iotPcBtn" onclick="toggleIotPc()">💻 PC Beep: OFF</button>
+          <button class="btn" onclick="iotAction('/api/iot/reconnect')">🔄 Reconnect USB</button>
+        </div>
+      </div>
+
       <!-- Real-time Incident Gallery -->
       <div class="card" style="margin-bottom:0;">
         <div class="card-title">Live Security Incident Log (SQLite + Evidence)</div>
@@ -718,6 +869,76 @@ async function uploadVid(input) {{
 async function forceReason() {{
   document.getElementById('llmReasonVal').innerText = 'Running Qwen2.5-0.5B cognitive reasoning on live ConvLSTM + YAMNet outputs...';
   await fetch('/api/force_reason', {{method:'POST'}});
+}}
+
+let iotLatestState = {{ armed: true, browser_enabled: true, pc_speaker_enabled: false, buzzer_mode: 'active', gate_closed: false, gate_auto_lock: true }};
+let webAudioCtx = null;
+let webSirenTimer = null;
+let webSirenPhase = false;
+
+function ensureAudioCtx() {{
+  if (!webAudioCtx) {{
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) webAudioCtx = new Ctx();
+  }}
+  if (webAudioCtx && webAudioCtx.state === 'suspended') {{
+    webAudioCtx.resume().catch(() => {{}});
+  }}
+}}
+
+function playBrowserTone(freq, durSec) {{
+  if (!webAudioCtx || webAudioCtx.state !== 'running') return;
+  try {{
+    const osc = webAudioCtx.createOscillator();
+    const gain = webAudioCtx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(freq, webAudioCtx.currentTime);
+    gain.gain.setValueAtTime(0.08, webAudioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, webAudioCtx.currentTime + durSec);
+    osc.connect(gain);
+    gain.connect(webAudioCtx.destination);
+    osc.start();
+    osc.stop(webAudioCtx.currentTime + durSec);
+  }} catch(e) {{}}
+}}
+
+function syncBrowserSiren(shouldRing) {{
+  if (shouldRing) {{
+    if (!webSirenTimer) {{
+      ensureAudioCtx();
+      webSirenTimer = setInterval(() => {{
+        webSirenPhase = !webSirenPhase;
+        playBrowserTone(webSirenPhase ? 1950 : 1350, 0.22);
+      }}, 260);
+      playBrowserTone(1950, 0.22);
+    }}
+  }} else if (webSirenTimer) {{
+    clearInterval(webSirenTimer);
+    webSirenTimer = null;
+  }}
+}}
+
+async function iotAction(url) {{
+  ensureAudioCtx();
+  await fetch(url, {{method:'POST'}});
+}}
+async function toggleIotArm() {{
+  ensureAudioCtx();
+  await fetch('/api/iot/buzzer/arm?enabled=' + (!iotLatestState.armed), {{method:'POST'}});
+}}
+async function toggleIotMode() {{
+  const next = iotLatestState.buzzer_mode === 'passive' ? 'active' : 'passive';
+  await fetch('/api/iot/buzzer/mode?mode=' + next, {{method:'POST'}});
+}}
+async function toggleIotBrowser() {{
+  ensureAudioCtx();
+  await fetch('/api/iot/buzzer/browser?enabled=' + (!iotLatestState.browser_enabled), {{method:'POST'}});
+}}
+async function toggleIotPc() {{
+  await fetch('/api/iot/buzzer/pc_speaker?enabled=' + (!iotLatestState.pc_speaker_enabled), {{method:'POST'}});
+}}
+async function toggleGateAuto() {{
+  await fetch('/api/iot/gate/auto?enabled=' + (!iotLatestState.gate_auto_lock), {{method:'POST'}});
 }}
 
 setInterval(async () => {{
@@ -823,6 +1044,69 @@ setInterval(async () => {{
       fScore.style.color = '#00e5a3';
       tText.style.color = '#00e5a3';
       tText.innerText = 'NORMAL MONITORING';
+    }}
+
+    if (d.iot) {{
+      iotLatestState = d.iot;
+      const cBadge = document.getElementById('iotConnBadge');
+      const sState = document.getElementById('iotSirenState');
+      const rText = document.getElementById('iotReasonText');
+      const mTag = document.getElementById('iotModeTag');
+
+      if (d.iot.arduino_ready) {{
+        cBadge.style.color = '#00e5a3';
+        cBadge.innerText = 'Arduino Ready (' + (d.iot.port || 'USB') + ')';
+      }} else if (d.iot.arduino_connected) {{
+        cBadge.style.color = '#f59e0b';
+        cBadge.innerText = (d.iot.port || 'USB') + ' Open (Upload .ino)';
+      }} else {{
+        cBadge.style.color = '#94a3b8';
+        cBadge.innerText = 'USB Disconnected (Browser Fallback)';
+      }}
+
+      if (d.iot.buzzer_active) {{
+        sState.style.color = '#ef4444';
+        sState.innerText = '🚨 SIREN RINGING';
+        mTag.className = 'badge badge-crit';
+      }} else if (!d.iot.armed) {{
+        sState.style.color = '#94a3b8';
+        sState.innerText = '🔇 MUTED';
+        mTag.className = 'badge badge-warn';
+      }} else {{
+        sState.style.color = '#00e5a3';
+        sState.innerText = 'IDLE / ARMED';
+        mTag.className = 'badge badge-safe';
+      }}
+      mTag.innerText = (d.iot.buzzer_mode === 'passive' ? 'PASSIVE TONE' : 'ACTIVE 5V');
+      rText.innerText = d.iot.last_error || ('Status: ' + (d.iot.trigger_reason || 'IDLE'));
+
+      document.getElementById('iotArmBtn').innerText = d.iot.armed ? '🛡️ Mute All' : '🛡️ Arm All';
+      document.getElementById('iotModeBtn').innerText = '⚙️ Mode: ' + (d.iot.buzzer_mode === 'passive' ? 'Passive' : 'Active');
+      document.getElementById('iotBrowserBtn').innerText = '🔊 Browser: ' + (d.iot.browser_enabled ? 'ON' : 'OFF');
+      document.getElementById('iotPcBtn').innerText = '💻 PC Beep: ' + (d.iot.pc_speaker_enabled ? 'ON' : 'OFF');
+
+      const gState = document.getElementById('iotGateState');
+      const lBadge = document.getElementById('iotLedBadge');
+      if (d.iot.gate_closed) {{
+        gState.style.color = '#ef4444';
+        gState.innerText = '🔒 GATE LOCKED CLOSED (90°)';
+      }} else {{
+        gState.style.color = '#00e5a3';
+        gState.innerText = '🚧 GATE OPEN (0°)';
+      }}
+      if (d.iot.led_state === 'RED_FLASH') {{
+        lBadge.className = 'badge badge-crit';
+        lBadge.innerText = '🔴 RED FLASH';
+      }} else if (d.iot.led_state === 'RED_SOLID') {{
+        lBadge.className = 'badge badge-warn';
+        lBadge.innerText = '🔴 RED LOCKED';
+      }} else {{
+        lBadge.className = 'badge badge-safe';
+        lBadge.innerText = '🟢 GREEN ON';
+      }}
+      document.getElementById('iotGateAutoBtn').innerText = '⚡ Auto-Gate: ' + (d.iot.gate_auto_lock ? 'ON' : 'OFF');
+
+      syncBrowserSiren(Boolean(d.iot.buzzer_active && d.iot.armed && d.iot.browser_enabled));
     }}
   }} catch(e) {{}}
 }}, 250);

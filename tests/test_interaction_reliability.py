@@ -145,6 +145,34 @@ def test_real_interaction_then_sprint_snatching_detected():
     assert "THEFT_SNATCHING_ROBBERY" in behaviors, f"Expected theft detection, got: {set(behaviors)}"
 
 
+def test_closeup_webcam_phone_snatch_detected_at_cpu_fps():
+    """Close-up subjects (h=360 px) at ~8.5 FPS CPU cadence: contact + rapid bolt (~185 px/s = 0.51 bh/s) triggers theft."""
+    az = YOLOConvLSTMBehaviorAnalyzer()
+    behaviors = []
+    t = 600.0
+    dt = 1.0 / 8.5  # Typical live CPU YOLO rate
+    # Phase 1: Close-up interaction (~0.5s)
+    for i in range(5):
+        ts = t + i * dt
+        res = az.update(
+            detections=[_det(71, 220, 260, 140, 360), _det(72, 310, 260, 140, 360)],
+            frame_w=640, frame_h=480, timestamp=ts,
+        )
+        behaviors.append(res["primary_behavior"])
+
+    # Phase 2: Thief turns/bolts off-screen right at ~190 px/s (~0.53 bh/s)
+    for i in range(5, 11):
+        ts = t + i * dt
+        flee_x = 310.0 + (i - 4) * (190.0 * dt)
+        res = az.update(
+            detections=[_det(71, 220, 260, 140, 360), _det(72, flee_x, 260, 100, 360)],
+            frame_w=640, frame_h=480, timestamp=ts,
+        )
+        behaviors.append(res["primary_behavior"])
+
+    assert "THEFT_SNATCHING_ROBBERY" in behaviors, f"Expected close-up webcam theft detection, got: {set(behaviors)}"
+
+
 if __name__ == "__main__":
     for fn in [
         test_overlapping_closeup_sway_is_benign,
@@ -153,6 +181,7 @@ if __name__ == "__main__":
         test_id_flicker_and_bbox_glitch_ignored,
         test_sustained_aggressive_fight_still_detected,
         test_real_interaction_then_sprint_snatching_detected,
+        test_closeup_webcam_phone_snatch_detected_at_cpu_fps,
     ]:
         fn()
         print(f"PASS  {fn.__name__}")

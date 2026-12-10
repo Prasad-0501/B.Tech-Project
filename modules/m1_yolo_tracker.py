@@ -820,6 +820,7 @@ class ZeroLagVideoStream:
         self.height = height
         self.source_label = "NO SOURCE"
         self.is_live = False
+        self.loop_count = 0
 
         self._cond = threading.Condition()
         self._latest: Optional[FramePacket] = None
@@ -886,6 +887,7 @@ class ZeroLagVideoStream:
 
             self.source_label = label
             self.is_live = live
+            self.loop_count = 0
             stop_evt = threading.Event()
             self._stop_evt = stop_evt
             self._thread = threading.Thread(
@@ -896,8 +898,12 @@ class ZeroLagVideoStream:
 
     # -- reader thread (owns the capture object) ----------------------------------
     def _reader_loop(self, cap, src, live: bool, vfps: float, stop_evt: threading.Event) -> None:
-        interval = 0.0 if live else 1.0 / vfps
+        # Recorded video files are gently paced (~14.5 FPS max) using exact video timestamps
+        # so CPU ByteTrack/ConvLSTM never drops >50% of fast interaction frames.
+        interval = 0.0 if live else max(1.0 / vfps, 0.068)
         fps_ema, t_prev, fails = 0.0, time.perf_counter(), 0
+        t_base = time.monotonic()
+        video_frame_idx = 0
         try:
             while not stop_evt.is_set():
                 t0 = time.perf_counter()
@@ -907,6 +913,10 @@ class ZeroLagVideoStream:
                     fails += 1
                     if not live:                       # loop video files
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        if fails == 1:
+                            self.loop_count += 1
+                            t_base = time.monotonic()
+                            video_frame_idx = 0
                         if fails > 5:
                             stop_evt.wait(0.2)         # broken file: don't spin
                     else:
@@ -918,6 +928,7 @@ class ZeroLagVideoStream:
                             fails = 0
                     continue
                 fails = 0
+                video_frame_idx += 1
 
                 if frame.shape[1] != self.width or frame.shape[0] != self.height:
                     fh, fw = frame.shape[:2]
@@ -936,10 +947,11 @@ class ZeroLagVideoStream:
                 inst = 1.0 / max(1e-4, now - t_prev)
                 t_prev = now
                 fps_ema = inst if fps_ema == 0.0 else 0.9 * fps_ema + 0.1 * inst
+                pkt_ts = time.monotonic() if live else (t_base + (video_frame_idx / vfps))
 
                 with self._cond:
                     self._frame_id += 1
-                    self._latest = FramePacket(frame, self._frame_id, round(fps_ema, 1), time.monotonic())
+                    self._latest = FramePacket(frame, self._frame_id, round(fps_ema, 1), pkt_ts)
                     self._cond.notify_all()
 
                 if interval:
